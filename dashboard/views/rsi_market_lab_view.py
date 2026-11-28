@@ -34,8 +34,17 @@ def valid_snapshot(s,tf,source,now):
     return bool(s and s.get('version')==1 and s.get('tf')==tf and s.get('source_id')==source and s.get('close_ms')==boundary(now,tf,8000))
 
 
-@st.fragment(run_every=5)
 def render_rsi_market_lab(host='127.0.0.1',port=6379,db=0):
+    mode=st.radio('Modo RSI Market Lab',['Live Monitor','Historical Replay'],horizontal=True,key='rsi_market_mode')
+    if mode=='Historical Replay':
+        from dashboard.views.rsi_market_replay_view import render_replay
+        render_replay()
+    else:
+        _render_live(host,port,db)
+
+
+@st.fragment(run_every=5)
+def _render_live(host='127.0.0.1',port=6379,db=0):
     st.markdown('## RSI Market Lab')
     st.caption('Binance Futures · Wilder RSI · Solo velas cerradas · Mercado transversal')
     client=redis.Redis(host=host,port=port,db=db,decode_responses=True,socket_timeout=5,socket_connect_timeout=3)
