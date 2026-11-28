@@ -1,4 +1,4 @@
-"""Independent read-only market-data consumer; writes only rsi-market:v1 keys.
+"""Independent read-only market-data consumer; writes only rsi-market:v1 and rsi-market:v3:exhaustion keys.
 Polling canonical history at closed boundaries avoids stream cursor loss on restart.
 """
 import argparse
@@ -12,6 +12,8 @@ import time
 
 from engine.live.data.redis_market_data_protocol import history_key, STATUS_KEY, HEARTBEAT_KEY, REPLAY_CLOCK_KEY
 from engine.live.data.rsi_market_core import TF_MS, PREFIX, PERIODS, boundary, closed_suffix, summarize, snapshot_key, metrics
+
+from engine.live.data.rsi_market_exhaustion import scan_bars, build_snapshot, exhaustion_key
 
 ROOT=Path(__file__).resolve().parents[3]
 UNIVERSE=ROOT/'refs/v2_oct_20261011/oct_dashboard_symbols_290.txt'
@@ -42,8 +44,9 @@ class Archive:
 
 
 class Worker:
-    def __init__(self,client,symbols,archive=None,settle=8,retry=20):
+    def __init__(self,client,symbols,archive=None,settle=8,retry=20,exhaustion=False):
         self.client=client; self.symbols=symbols; self.archive=archive
+        self.exhaustion=exhaustion
         self.settle=settle; self.retry=retry; self.state={}; self.source_id=None
     def status(self,phase,**kwargs):
         self.client.set(f'{PREFIX}:status',json.dumps(dict(phase=phase,updated_ms=int(time.time()*1000),**kwargs)),ex=45)
@@ -58,14 +61,14 @@ class Worker:
         source_id=status.get('service_id')
         if source_id!=self.source_id:
             self.state.clear(); self.source_id=source_id
-        self.status('RUNNING',active_tfs=active,expected_symbols=len(self.symbols),producer_symbols=status.get('symbols'),source_id=source_id)
+        self.status('RUNNING',active_tfs=active,expected_symbols=len(self.symbols),producer_symbols=status.get('symbols'),source_id=source_id,exhaustion_enabled=self.exhaustion)
         for tf in sorted(active,key=lambda t: TF_MS[t],reverse=True):
             target=boundary(now_ms,tf,self.settle*1000)
             state=self.state.get(tf)
             if state and state['target']==target:
                 if state.get('published') and (all(s in state['rows'] and state['rows'][s]['bars']>max(PERIODS) for s in self.symbols) or now_ms-state['attempt']<self.retry*1000): continue
             else:
-                state={'target':target,'rows':{},'attempt':0}; self.state[tf]=state
+                state={'target':target,'rows':{},'attempt':0,'scans':{}}; self.state[tf]=state
             pending=[s for s in self.symbols if s not in state['rows'] or state['rows'][s]['bars']<=max(PERIODS)]
             for start in range(0,len(pending),32):
                 group=pending[start:start+32]
@@ -75,6 +78,12 @@ class Worker:
                     bars=closed_suffix(raw,s,tf,target)
                     row=summarize(s,tf,bars)
                     if row is not None: state['rows'][s]=row
+                    if self.exhaustion and bars:
+                        try:
+                            state['scans'][s]=scan_bars(s,tf,bars)
+                        except Exception:
+                            state['scans'].pop(s,None)
+                            LOG.exception('Exhaustion scan failed for %s %s',s,tf)
             state['attempt']=now_ms
             rows=[state['rows'][s] for s in self.symbols if s in state['rows']]
             snapshot=dict(version=1,tf=tf,close_ms=target,generated_ms=int(time.time()*1000),source_id=source_id,
@@ -82,6 +91,13 @@ class Worker:
                           rows=rows,metrics={str(p):metrics(rows,p) for p in PERIODS})
             if self.archive: self.archive.save(snapshot)
             self.client.set(snapshot_key(tf),json.dumps(snapshot,allow_nan=False,separators=(',',':')))
+            if self.exhaustion:
+                try:
+                    exhaustion=build_snapshot(tf,target,source_id,len(self.symbols),state['scans'],int(time.time()*1000))
+                    self.client.set(exhaustion_key(tf),json.dumps(exhaustion,allow_nan=False,separators=(',',':')))
+                    LOG.info('Exhaustion %s eligible=%s candidates=%s',tf,exhaustion['eligible'],len(exhaustion['events']))
+                except Exception:
+                    LOG.exception('Exhaustion snapshot failed for %s',tf)
             state['published']=True
             LOG.info('%s close=%s coverage=%s/%s',tf,target,len(rows),len(self.symbols))
 
@@ -93,12 +109,13 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--symbols',default=str(UNIVERSE)); parser.add_argument('--archive',default=str(ROOT/'reports/rsi_market_v1/snapshots.sqlite3'))
     parser.add_argument('--retention-days',type=int,default=7); parser.add_argument('--no-archive',action='store_true'); parser.add_argument('--once',action='store_true')
+    parser.add_argument('--no-exhaustion',action='store_true',help='Disable V3 candidate scanner; retain V1/V2')
     args=parser.parse_args()
     if args.retention_days<1: parser.error('retention must be >=1')
     logging.basicConfig(level=logging.INFO,format='%(asctime)s %(levelname)s %(message)s')
     client=redis.Redis(host=os.getenv('REDIS_HOST','127.0.0.1'),port=int(os.getenv('REDIS_PORT','6379')),db=int(os.getenv('REDIS_DB','0')),decode_responses=True,socket_timeout=10,socket_connect_timeout=5)
     archive=None if args.no_archive else Archive(args.archive,args.retention_days)
-    worker=Worker(client,load_symbols(args.symbols),archive)
+    worker=Worker(client,load_symbols(args.symbols),archive,exhaustion=not args.no_exhaustion)
     # A single local process is expected; Redis lease prevents accidental duplicate workers.
     lock=client.lock(f'{PREFIX}:worker-lock',timeout=180,blocking_timeout=0)
     if not lock.acquire(): raise SystemExit('RSI worker already running')
