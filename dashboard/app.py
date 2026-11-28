@@ -8513,6 +8513,7 @@ def render_current_market_flow_panel(
 DASHBOARD_SECTIONS = {
     "overview": "📊 Overview",
     "market_flow": "🌊 Market Flow",
+    "rsi_market_lab": "RSI Market Lab",
     "micro_flow": "⚡ Micro Flow V3",
     "volume_exhaustion": "⚡ Volume Exhaustion",
     "micro_reaction": "🧬 Micro REACTION",
@@ -8555,6 +8556,11 @@ selected_section = st.sidebar.radio(
     format_func=DASHBOARD_SECTIONS.get,
     key="dashboard_section",
 )
+
+if selected_section == "rsi_market_lab":
+    from dashboard.views.rsi_market_lab_view import render_rsi_market_lab
+    render_rsi_market_lab(DASHBOARD_REDIS_HOST, DASHBOARD_REDIS_PORT, DASHBOARD_REDIS_DB)
+    st.stop()
 
 if (
     df_raw.empty
