@@ -14,6 +14,7 @@ from engine.live.data.redis_market_data_protocol import history_key, STATUS_KEY,
 from engine.live.data.rsi_market_core import TF_MS, PREFIX, PERIODS, boundary, closed_suffix, summarize, snapshot_key, metrics
 
 from engine.live.data.rsi_market_exhaustion import scan_bars, build_snapshot, exhaustion_key
+from engine.live.data.rsi_market_registry import Registry, registry_status_key, GIB, registry_path
 
 ROOT=Path(__file__).resolve().parents[3]
 UNIVERSE=ROOT/'refs/v2_oct_20261011/oct_dashboard_symbols_290.txt'
@@ -44,9 +45,9 @@ class Archive:
 
 
 class Worker:
-    def __init__(self,client,symbols,archive=None,settle=8,retry=20,exhaustion=False):
+    def __init__(self,client,symbols,archive=None,settle=8,retry=20,exhaustion=False,registry=None):
         self.client=client; self.symbols=symbols; self.archive=archive
-        self.exhaustion=exhaustion
+        self.exhaustion=exhaustion; self.registry=registry
         self.settle=settle; self.retry=retry; self.state={}; self.source_id=None
     def status(self,phase,**kwargs):
         self.client.set(f'{PREFIX}:status',json.dumps(dict(phase=phase,updated_ms=int(time.time()*1000),**kwargs)),ex=45)
@@ -61,7 +62,7 @@ class Worker:
         source_id=status.get('service_id')
         if source_id!=self.source_id:
             self.state.clear(); self.source_id=source_id
-        self.status('RUNNING',active_tfs=active,expected_symbols=len(self.symbols),producer_symbols=status.get('symbols'),source_id=source_id,exhaustion_enabled=self.exhaustion)
+        self.status('RUNNING',active_tfs=active,expected_symbols=len(self.symbols),producer_symbols=status.get('symbols'),source_id=source_id,exhaustion_enabled=self.exhaustion,registry_enabled=self.exhaustion and self.registry is not None)
         for tf in sorted(active,key=lambda t: TF_MS[t],reverse=True):
             target=boundary(now_ms,tf,self.settle*1000)
             state=self.state.get(tf)
@@ -80,7 +81,7 @@ class Worker:
                     if row is not None: state['rows'][s]=row
                     if self.exhaustion and bars:
                         try:
-                            state['scans'][s]=scan_bars(s,tf,bars)
+                            state['scans'][s]=scan_bars(s,tf,bars,with_evidence=self.registry is not None)
                         except Exception:
                             state['scans'].pop(s,None)
                             LOG.exception('Exhaustion scan failed for %s %s',s,tf)
@@ -94,6 +95,15 @@ class Worker:
             if self.exhaustion:
                 try:
                     exhaustion=build_snapshot(tf,target,source_id,len(self.symbols),state['scans'],int(time.time()*1000))
+                    if self.registry is not None:
+                        try:
+                            inserted=self.registry.save(exhaustion,state['scans'],snapshot)
+                            info=dict(phase='OK',close_ms=target,updated_ms=int(time.time()*1000),inserted=inserted,candidates=len(exhaustion['events']))
+                            LOG.info('Registry %s close=%s inserted=%s',tf,target,inserted)
+                        except Exception as exc:
+                            info=dict(phase='ERROR',close_ms=target,updated_ms=int(time.time()*1000),error=str(exc))
+                            LOG.exception('Registry save failed for %s; live scanner continues',tf)
+                        self.client.set(registry_status_key(tf),json.dumps(info))
                     self.client.set(exhaustion_key(tf),json.dumps(exhaustion,allow_nan=False,separators=(',',':')))
                     LOG.info('Exhaustion %s eligible=%s candidates=%s',tf,exhaustion['eligible'],len(exhaustion['events']))
                 except Exception:
@@ -110,12 +120,17 @@ def main():
     parser.add_argument('--symbols',default=str(UNIVERSE)); parser.add_argument('--archive',default=str(ROOT/'reports/rsi_market_v1/snapshots.sqlite3'))
     parser.add_argument('--retention-days',type=int,default=7); parser.add_argument('--no-archive',action='store_true'); parser.add_argument('--once',action='store_true')
     parser.add_argument('--no-exhaustion',action='store_true',help='Disable V3 candidate scanner; retain V1/V2')
+    parser.add_argument('--no-registry',action='store_true',help='Disable V3.1 persistence only')
+    parser.add_argument('--registry-min-free-gib',type=float,default=2)
+    parser.add_argument('--registry-max-gib',type=float,default=2)
     args=parser.parse_args()
+    if args.registry_min_free_gib<0 or args.registry_max_gib<0.001: parser.error('invalid registry storage limits')
     if args.retention_days<1: parser.error('retention must be >=1')
     logging.basicConfig(level=logging.INFO,format='%(asctime)s %(levelname)s %(message)s')
     client=redis.Redis(host=os.getenv('REDIS_HOST','127.0.0.1'),port=int(os.getenv('REDIS_PORT','6379')),db=int(os.getenv('REDIS_DB','0')),decode_responses=True,socket_timeout=10,socket_connect_timeout=5)
     archive=None if args.no_archive else Archive(args.archive,args.retention_days)
-    worker=Worker(client,load_symbols(args.symbols),archive,exhaustion=not args.no_exhaustion)
+    registry=None if args.no_registry or args.no_exhaustion else Registry(registry_path(),int(args.registry_min_free_gib*GIB),int(args.registry_max_gib*GIB))
+    worker=Worker(client,load_symbols(args.symbols),archive,exhaustion=not args.no_exhaustion,registry=registry)
     # A single local process is expected; Redis lease prevents accidental duplicate workers.
     lock=client.lock(f'{PREFIX}:worker-lock',timeout=180,blocking_timeout=0)
     if not lock.acquire(): raise SystemExit('RSI worker already running')

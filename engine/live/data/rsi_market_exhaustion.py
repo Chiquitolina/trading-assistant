@@ -90,14 +90,21 @@ def detect_series(symbol, tf, period, bars, rsi):
     return sorted(events,key=lambda e:(e['confirmed_ms'],e['event_id']))
 
 
-def scan_bars(symbol,tf,bars):
+def scan_bars(symbol,tf,bars,with_evidence=False):
     prices=[b['close'] for b in bars]
-    eligible=[]; events=[]
+    eligible=[]; events=[]; evidence={}
     for p in PERIODS:
         if len(bars)<minimum_bars(p): continue
         eligible.append(p)
-        events.extend(detect_series(symbol,tf,p,bars,wilder(prices,p)))
-    return dict(eligible=eligible,events=events)
+        series=wilder(prices,p)
+        found=detect_series(symbol,tf,p,bars,series)
+        events.extend(found)
+        if with_evidence and found:
+            from engine.live.data.rsi_market_registry import evidence_for
+            evidence.update({e['event_id']:evidence_for(e,bars,series) for e in found})
+    result=dict(eligible=eligible,events=events)
+    if with_evidence: result['evidence']=evidence
+    return result
 
 
 def matches(event,period,low,high,lookback,require_all=False):

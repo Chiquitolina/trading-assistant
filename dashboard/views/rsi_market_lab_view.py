@@ -40,8 +40,13 @@ def render_rsi_market_lab(host='127.0.0.1',port=6379,db=0):
         from dashboard.views.rsi_market_replay_view import render_replay
         render_replay()
     elif mode=='Exhaustion Scanner':
-        from dashboard.views.rsi_market_exhaustion_view import render_exhaustion
-        render_exhaustion(host,port,db)
+        sub=st.radio('Exhaustion',['Live Events','Event Registry'],horizontal=True,key='rsi_ex_submode')
+        if sub=='Event Registry':
+            from dashboard.views.rsi_market_registry_view import render_registry
+            render_registry(host,port,db)
+        else:
+            from dashboard.views.rsi_market_exhaustion_view import render_exhaustion
+            render_exhaustion(host,port,db)
     else:
         _render_live(host,port,db)
 

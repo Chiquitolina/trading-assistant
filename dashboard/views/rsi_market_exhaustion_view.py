@@ -60,7 +60,7 @@ def render_exhaustion(host='127.0.0.1',port=6379,db=0):
     st.caption(f'{len(events)} eventos · {len(set(e["symbol"] for e in events))} activos únicos · Un activo puede tener múltiples eventos.')
     with st.expander('Reglas del detector'):
         st.write(f'Pivotes RSI estrictos ±{RADIUS} velas; confirmación {RADIUS} velas después. Precio: extremo high/low dentro de la ventana del pivote. Pivotes consecutivos del mismo lado, separación mínima {MIN_SEP}, extensión máxima {MAX_SPAN} velas. Avance de precio ≥{MIN_PRICE_PCT}% por tramo de meseta o entre los dos puntos de divergencia; divergencia RSI ≥{MIN_RSI_DIFF} puntos; rango de meseta ≤{PLATEAU_TOL} puntos. No se buscan combinaciones arbitrarias de pivotes ni se predice reversión.')
-        st.write('Los filtros de extremos no modifican la geometría. La primera vela extrema basta en divergencias salvo que se exijan todos los pivotes; los tres contactos de meseta deben ser extremos. Se examinan hasta 24 cierres recientes, no se conserva un diario de señales.')
+        st.write('Los filtros de extremos no modifican la geometría. La primera vela extrema basta en divergencias salvo que se exijan todos los pivotes; los tres contactos de meseta deben ser extremos. Se examinan hasta 24 cierres recientes, el registro V3.1 conserva los candidatos únicos cuando está habilitado.')
     if not events:
         st.info('Sin candidatos que cumplan los filtros en este snapshot.'); return
     table=pd.DataFrame([dict(symbol=e['symbol'],mechanism=KINDS[e['kind']],confirmation=date(e['confirmed_ms']),age=e['age_bars'],price_pct=e['price_change_pct'],rsi_change=e['rsi_change'],rsi_range=e['rsi_range'],rsi_anchors=' / '.join(f'{p["rsi"]:.2f}' for p in e['anchors']),event_id=e['event_id']) for e in events])
