@@ -1,11 +1,10 @@
 """V3 live scanner UI, reading only the worker's completed snapshots."""
 import json
 import time
+import sqlite3
 from datetime import datetime, timezone
 
 import pandas as pd
-import plotly.graph_objects as go
-from plotly.subplots import make_subplots
 import redis
 import streamlit as st
 
@@ -27,7 +26,7 @@ def fresh(snap, tf, source, now):
 
 @st.fragment(run_every=5)
 def render_exhaustion(host='127.0.0.1',port=6379,db=0):
-    st.markdown('## RSI Exhaustion Scanner · V3')
+    st.markdown('## RSI Exhaustion Scanner · V3.3')
     st.caption('Candidatos estructurales confirmados al cierre · No son entradas ni señales de rentabilidad validada.')
     c1,c2,c3,c4=st.columns(4)
     tf=c1.selectbox('Timeframe',list(TF_MS),key='rsi_ex_tf')
@@ -64,7 +63,7 @@ def render_exhaustion(host='127.0.0.1',port=6379,db=0):
     if not events:
         st.info('Sin candidatos que cumplan los filtros en este snapshot.'); return
     table=pd.DataFrame([dict(symbol=e['symbol'],mechanism=KINDS[e['kind']],confirmation=date(e['confirmed_ms']),age=e['age_bars'],price_pct=e['price_change_pct'],rsi_change=e['rsi_change'],rsi_range=e['rsi_range'],rsi_anchors=' / '.join(f'{p["rsi"]:.2f}' for p in e['anchors']),event_id=e['event_id']) for e in events])
-    st.dataframe(table.drop(columns=['event_id']).round(3),hide_index=True,use_container_width=True,height=340)
+    st.dataframe(table.drop(columns=['event_id']).round(3),hide_index=True,width='stretch',height=340)
     st.download_button('Descargar candidatos CSV',table.to_csv(index=False).encode(),f'rsi_exhaustion_{tf}_{period}_{snap["close_ms"]}.csv','text/csv',key='rsi_ex_csv')
     by_id={e['event_id']:e for e in events}; ids=list(by_id)
     if st.session_state.get('rsi_ex_event') not in by_id: st.session_state['rsi_ex_event']=ids[0]
@@ -73,20 +72,27 @@ def render_exhaustion(host='127.0.0.1',port=6379,db=0):
     try:
         bars=closed_suffix(client.lrange(history_key(event['symbol'],tf),0,-1),event['symbol'],tf,snap['close_ms'])
     except redis.RedisError as exc:
-        st.warning(f'No hay acceso al historial del inspector: {exc}'); return
-    if not bars or bars[0]['timestamp']+TF_MS[tf]>min(a['price_close_ms'] for a in event['anchors']):
-        st.warning('El buffer actual no contiene todos los anclajes del evento.'); return
-    frame=pd.DataFrame(bars); frame['time']=pd.to_datetime(frame.timestamp+TF_MS[tf],unit='ms',utc=True); frame['rsi']=wilder(frame.close.tolist(),period)
-    earliest=min(min(a['rsi_close_ms'],a['price_close_ms']) for a in event['anchors'])
-    frame=frame[frame.timestamp+TF_MS[tf]>=earliest-20*TF_MS[tf]]
-    fig=make_subplots(rows=2,cols=1,shared_xaxes=True,row_heights=[.65,.35],vertical_spacing=.07)
-    fig.add_trace(go.Candlestick(x=frame.time,open=frame.open,high=frame.high,low=frame.low,close=frame.close,name='Precio'),row=1,col=1)
-    fig.add_trace(go.Scatter(x=frame.time,y=frame.rsi,name=f'RSI {period}',line=dict(color='#a58adb')),row=2,col=1)
-    color='#f04465' if event['kind'] in ('BEARISH_DIVERGENCE','UPPER_PLATEAU') else '#16c784'
-    for row,xkey,ykey in [(1,'price_close_ms','price'),(2,'rsi_close_ms','rsi')]:
-        fig.add_trace(go.Scatter(x=pd.to_datetime([a[xkey] for a in event['anchors']],unit='ms',utc=True),y=[a[ykey] for a in event['anchors']],mode='lines+markers',name='Anclajes publicados',line=dict(color=color,dash='dash'),marker=dict(size=9),showlegend=row==1),row=row,col=1)
-    for level in (low,50,high): fig.add_hline(y=level,line_dash='dot',row=2,col=1)
-    fig.add_vline(x=pd.to_datetime(event['confirmed_ms'],unit='ms',utc=True).to_pydatetime(),line_dash='dash',line_color='#eab308')
-    fig.update_yaxes(range=[0,100],row=2,col=1); fig.update_layout(template='plotly_dark',height=560,xaxis_rangeslider_visible=False,margin=dict(l=10,r=10,t=15,b=10))
-    st.plotly_chart(fig,use_container_width=True,key='rsi_ex_inspector')
-    st.caption('Línea amarilla: cierre de confirmación. Los anclajes son los valores publicados; el RSI de fondo se recalcula desde el buffer actual y puede variar levemente. Las velas posteriores a la confirmación son contexto visual, no participaron en detectar el evento.')
+        st.warning(f'No hay acceso al historial en vivo del inspector: {exc}'); bars=[]
+    from engine.live.data.rsi_market_registry import open_registry, get_event, registry_path
+    from dashboard.views.rsi_market_quality_view import render_quality
+    archived=None
+    try:
+        if registry_path().exists():
+            with open_registry() as conn: archived=get_event(conn,event['event_id'])
+    except (sqlite3.Error,OSError,ValueError) as exc:
+        st.warning(f'No se pudo leer evidencia archivada: {exc}')
+    step=TF_MS[tf]
+    post=[b for b in bars if b['timestamp']+step>event['confirmed_ms']]
+    if archived:
+        if archived['event']['anchors']!=event['anchors']:
+            st.warning('Los anclajes en vivo difieren de la primera observación; se muestra la evidencia original archivada.')
+        event=archived['event']; evidence=archived['evidence']; exact=True
+    else:
+        if not bars or bars[0]['timestamp']+step>min(min(a['price_close_ms'],a['rsi_close_ms']) for a in event['anchors']):
+            st.warning('El buffer actual no contiene todos los anclajes del evento.'); return
+        evidence=[dict(b,rsi=r) for b,r in zip(bars,wilder([b['close'] for b in bars],period))]; exact=False
+    show_post=st.checkbox('Mostrar POST del evento en vivo',False,key=f'rsi_ex_quality_show_{chosen}')
+    try:
+        render_quality(event,evidence,low,high,post=post if show_post else (),key='rsi_live_quality',exact=exact)
+    except (ValueError,KeyError) as exc:
+        st.warning(f'Evidencia no evaluable: {exc}')

@@ -5,8 +5,6 @@ import json
 import time
 
 import pandas as pd
-import plotly.graph_objects as go
-from plotly.subplots import make_subplots
 import redis
 import streamlit as st
 
@@ -21,27 +19,12 @@ def stamp(ms):
 
 
 def plot_event(payload,low,high,post=None):
-    e=payload['event']; frame=pd.DataFrame(payload['evidence']); step=TF_MS[e['tf']]
-    frame['time']=pd.to_datetime(frame.timestamp+step,unit='ms',utc=True)
-    fig=make_subplots(rows=2,cols=1,shared_xaxes=True,row_heights=[.65,.35],vertical_spacing=.07)
-    fig.add_trace(go.Candlestick(x=frame.time,open=frame.open,high=frame.high,low=frame.low,close=frame.close,name='Precio'),row=1,col=1)
-    if post:
-        after=pd.DataFrame(post); after['time']=pd.to_datetime(after.timestamp+step,unit='ms',utc=True)
-        fig.add_trace(go.Candlestick(x=after.time,open=after.open,high=after.high,low=after.low,close=after.close,name='Precio POST'),row=1,col=1)
-        fig.add_vrect(x0=frame.time.iloc[-1].to_pydatetime(),x1=after.time.iloc[-1].to_pydatetime(),fillcolor='#16a878',opacity=.07,line_width=0)
-    fig.add_trace(go.Scatter(x=frame.time,y=frame.rsi,name=f'RSI {e["period"]}',line=dict(color='#a58adb')),row=2,col=1)
-    color='#f04465' if e['kind'] in ('BEARISH_DIVERGENCE','UPPER_PLATEAU') else '#16c784'
-    for row,xkey,ykey in [(1,'price_close_ms','price'),(2,'rsi_close_ms','rsi')]:
-        fig.add_trace(go.Scatter(x=pd.to_datetime([a[xkey] for a in e['anchors']],unit='ms',utc=True),y=[a[ykey] for a in e['anchors']],mode='lines+markers',name='Anclajes originales',line=dict(color=color,dash='dash'),marker=dict(size=9),showlegend=row==1),row=row,col=1)
-    for level in (low,50,high): fig.add_hline(y=level,line_dash='dot',row=2,col=1)
-    fig.add_vline(x=pd.to_datetime(e['confirmed_ms'],unit='ms',utc=True).to_pydatetime(),line_dash='dash',line_color='#eab308')
-    fig.update_yaxes(range=[0,100],row=2,col=1)
-    fig.update_layout(template='plotly_dark',height=560,xaxis_rangeslider_visible=False,margin=dict(l=10,r=10,t=15,b=10))
-    st.plotly_chart(fig,width='stretch',key='rsi_registry_inspector')
+    from dashboard.views.rsi_market_quality_view import render_quality
+    render_quality(payload['event'],payload['evidence'],low,high,post=post or (),key='rsi_registry_quality',exact=True)
 
 
 def render_registry(host='127.0.0.1',port=6379,db=0):
-    st.markdown('## Exhaustion Event Registry · V3.2')
+    st.markdown('## Exhaustion Event Registry · V3.3')
     st.caption('Candidatos únicos archivados desde la primera observación. Evidencia PRE congelada; POST oculto por defecto. Fechas UTC.')
     if st.button('Actualizar registro',key='rsi_reg_refresh'): pass  # clicking triggers a rerun
     try:
@@ -99,6 +82,20 @@ def render_registry(host='127.0.0.1',port=6379,db=0):
             for col in ('confirmed_ms','first_seen_ms','observed_close_ms'): table[col]=table[col].map(stamp)
             st.dataframe(table.drop(columns=['event_id']).round(3),hide_index=True,width='stretch',height=370)
             st.download_button('CSV de esta página',table.to_csv(index=False).encode(),'rsi_registry_page.csv','text/csv',key='rsi_reg_csv')
+            if st.checkbox('Auditar calidad PRE de esta página (máximo 100)',False,key='rsi_quality_page'):
+                from engine.live.data.rsi_market_quality import quality
+                audits=[]
+                for r in rows:
+                    try:
+                        item=get_event(conn,r['event_id'])
+                        if item is None: raise ValueError('Evento no disponible')
+                        audits.append(dict(event_id=r['event_id'],symbol=r['symbol'],tf=r['tf'],period=r['period'],kind=r['kind'],discovery=item['discovery'],**quality(item['event'],item['evidence'],low,high)['summary']))
+                    except (ValueError,KeyError) as exc:
+                        audits.append(dict(event_id=r['event_id'],symbol=r['symbol'],tf=r['tf'],period=r['period'],kind=r['kind'],audit_error=str(exc)))
+                audit_table=pd.DataFrame(audits)
+                st.dataframe(audit_table.round(4),hide_index=True,width='stretch',height=320)
+                st.download_button('CSV calidad PRE de esta página',audit_table.to_csv(index=False).encode(),'rsi_quality_page.csv','text/csv',key='rsi_quality_page_csv')
+                st.caption('Solo la página filtrada; no es una estadística global ni una selección por resultados POST.')
             by_id={r['event_id']:r for r in rows}; ids=list(by_id)
             if st.session_state.get('rsi_reg_event') not in by_id: st.session_state['rsi_reg_event']=ids[0]
             selected=st.selectbox('Inspeccionar evento histórico',ids,format_func=lambda k:f'{by_id[k]["symbol"]} · {by_id[k]["tf"]} · {KINDS[by_id[k]["kind"]]} · {stamp(by_id[k]["confirmed_ms"])}',key='rsi_reg_event')
@@ -120,7 +117,6 @@ def render_registry(host='127.0.0.1',port=6379,db=0):
                 if results: st.dataframe(pd.DataFrame(results).round(4),hide_index=True,width='stretch')
                 else: st.info('Todavía no se completó el primer horizonte de 5 velas.')
                 st.download_button('JSON POST del evento',json.dumps(dict(tracking=tracking,bars=post,metrics=results),ensure_ascii=False,indent=2).encode(),'rsi_event_post.json','application/json',key='rsi_post_json')
-        st.dataframe(pd.DataFrame(e['anchors']).assign(rsi_close_ms=lambda d:d.rsi_close_ms.map(stamp),price_close_ms=lambda d:d.price_close_ms.map(stamp)),hide_index=True,width='stretch')
         st.download_button('JSON del evento + evidencia',json.dumps(payload,ensure_ascii=False,indent=2).encode(),'rsi_event.json','application/json',key='rsi_reg_json')
         st.caption('La línea amarilla indica confirmación. El gráfico usa la evidencia original registrada, sin recalcular RSI ni consultar Redis. El POST solo se muestra al activarlo.')
     except (sqlite3.Error,OSError,ValueError,KeyError) as exc:
