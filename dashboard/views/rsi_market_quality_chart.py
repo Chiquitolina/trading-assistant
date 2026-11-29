@@ -6,7 +6,7 @@ from engine.live.data.rsi_market_core import TF_MS
 from engine.live.data.rsi_market_quality import UPPER, quality, pre_series, rsi_pivots
 
 
-def figure(event,bars,low,high,post=(),pre_count=20,post_count=0,anchors=True,swings=True,band=True,extend=False,labels=True,confirmations=False):
+def figure(event,bars,low,high,post=(),pre_count=20,post_count=0,anchors=True,swings=True,band=True,extend=False,labels=True,confirmations=False,post_rsi=True,post_swings=False,post_structures=True):
     pre,times=pre_series(event,bars); step=TF_MS[event['tf']]; end=event['confirmed_ms']
     audit=quality(event,pre,low,high); contacts=audit['contacts']; earliest=min(min(a['rsi_ms'],a['price_ms']) for a in contacts)
     start=max(times[0],earliest-pre_count*step)
@@ -29,6 +29,31 @@ def figure(event,bars,low,high,post=(),pre_count=20,post_count=0,anchors=True,sw
         f=pd.DataFrame(after); f['time']=pd.to_datetime(f.timestamp+step,unit='ms',utc=True); candles(f,'Precio POST')
         fig.add_vrect(x0=dt(end),x1=f.time.iloc[-1].to_pydatetime(),fillcolor='#16a878',opacity=.07,line_width=0)
     fig.add_trace(go.Scatter(x=frame.time,y=frame.rsi,name=f'RSI {event["period"]} PRE',line=dict(color='#a58adb'),connectgaps=False),row=2,col=1)
+    if after and post_rsi:
+        known=[]
+        for bar in after:
+            if bar.get('rsi') is None: break
+            known.append(bar)
+        if known:
+            from engine.live.data.rsi_market_post_rsi import observations
+            fig.add_trace(go.Scatter(x=[dt(end)]+[dt(b['timestamp']+step) for b in known],y=[frame.rsi.iloc[-1]]+[b['rsi'] for b in known],name=f'RSI {event["period"]} POST',line=dict(color='#a58adb'),connectgaps=False),row=2,col=1)
+            follow=observations(event,bars,known,low,high)
+            if post_swings:
+                for side,symbol in [('HIGH','triangle-down'),('LOW','triangle-up')]:
+                    pts=[p for p in follow['pivots'] if p['side']==side]
+                    fig.add_trace(go.Scatter(x=[dt(p['close_ms']) for p in pts],y=[p['rsi'] for p in pts],mode='markers',name=f'Pivotes POST {side}',marker=dict(symbol=symbol,size=8,color='#e9d8a6')),row=2,col=1)
+            if post_structures:
+                bytime={b['timestamp']+step:b for b in known}
+                for k,name,c in [('trendline_break_ms','Cruce directriz','#eab308'),('plateau_break_ms','Cruce banda','#eab308'),('reentry_ms','Reingreso extremo','#38bdf8'),('rsi_invalidation_ms','Invalidación RSI','#f97316'),('adverse_price_close_break_ms','Ruptura precio adversa','#f97316')]:
+                    t=follow[k]
+                    if t in bytime:
+                        row=1 if k=='adverse_price_close_break_ms' else 2
+                        fig.add_trace(go.Scatter(x=[dt(t)],y=[bytime[t]['close' if row==1 else 'rsi']],mode='markers',name=name,marker=dict(symbol='diamond',size=10,color=c)),row=row,col=1)
+                for n,e in enumerate(follow['second_divergences']):
+                    for row,xk,yk in [(1,'price_close_ms','price'),(2,'rsi_close_ms','rsi')]:
+                        fig.add_trace(go.Scatter(x=[dt(a[xk]) for a in e['anchors']],y=[a[yk] for a in e['anchors']],mode='lines+markers',name='Divergencia posterior',showlegend=n==0 and row==2,line=dict(color='#38bdf8',dash='dash')),row=row,col=1)
+                for level in follow['levels']:
+                    fig.add_shape(type='rect',x0=dt(level['contacts'][0]['close_ms']),x1=dt(known[-1]['timestamp']+step),y0=level['low'],y1=level['high'],fillcolor='#38bdf8',opacity=.15,line=dict(color='#38bdf8',width=1),row=2,col=1)
     upper=event['kind'] in UPPER; color='#f04465' if upper else '#16c784'
     if swings:
         for side,symbol,c in [('HIGH','triangle-down','#e9a8b3'),('LOW','triangle-up','#8de1c0')]:

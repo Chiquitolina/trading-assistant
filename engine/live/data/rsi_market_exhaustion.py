@@ -92,7 +92,7 @@ def detect_series(symbol, tf, period, bars, rsi):
 
 def scan_bars(symbol,tf,bars,with_evidence=False):
     prices=[b['close'] for b in bars]
-    eligible=[]; events=[]; evidence={}
+    eligible=[]; events=[]; evidence={}; seeds={}
     for p in PERIODS:
         if len(bars)<minimum_bars(p): continue
         eligible.append(p)
@@ -102,8 +102,13 @@ def scan_bars(symbol,tf,bars,with_evidence=False):
         if with_evidence and found:
             from engine.live.data.rsi_market_registry import evidence_for
             evidence.update({e['event_id']:evidence_for(e,bars,series) for e in found})
+            from engine.live.data.rsi_market_post_rsi import wilder_states
+            states=wilder_states(prices,p); step=TF_MS[tf]
+            for e in found:
+                i=(e['confirmed_ms']-bars[0]['timestamp'])//step-1
+                g,l=states[i]; seeds[e['event_id']]=dict(gain=g,loss=l,close=prices[i])
     result=dict(eligible=eligible,events=events)
-    if with_evidence: result['evidence']=evidence
+    if with_evidence: result['evidence']=evidence; result['seeds']=seeds
     return result
 
 

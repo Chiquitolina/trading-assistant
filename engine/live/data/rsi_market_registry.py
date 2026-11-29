@@ -101,7 +101,8 @@ class Registry:
         with closing(sqlite3.connect(self.path,timeout=3)) as conn:
             conn.execute('PRAGMA journal_mode=WAL')
             conn.execute('PRAGMA synchronous=FULL')
-            conn.executescript(SCHEMA)
+            from engine.live.data.rsi_market_post_rsi import SEED_SCHEMA, valid_seed
+            conn.executescript(SCHEMA+SEED_SCHEMA)
             page=conn.execute('PRAGMA page_size').fetchone()[0]
             conn.execute(f'PRAGMA max_page_count={self.max_bytes//page}')
             with conn:
@@ -120,6 +121,9 @@ class Registry:
                     cursor=conn.execute('INSERT OR IGNORE INTO events VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
                         (e['event_id'],e['symbol'],e['tf'],p,e['kind'],e['confirmed_ms'],snap['generated_ms'],snap['close_ms'],snap['source_id'],vals[0],min(vals),max(vals),e['price_change_pct'],e['rsi_change'],pack(payload)))
                     inserted+=cursor.rowcount
+                    seed=scans[e['symbol']].get('seeds',{}).get(e['event_id'])
+                    if cursor.rowcount and seed and valid_seed(seed,ev):
+                        conn.execute('INSERT OR IGNORE INTO post_rsi_seed VALUES (?,?,?)',(e['event_id'],'ORIGINAL_SEED',pack(seed)))
                 conn.execute('''INSERT INTO checkpoints VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(tf) DO UPDATE SET
                  close_ms=excluded.close_ms,observed_ms=excluded.observed_ms,scanned=excluded.scanned,
                  expected=excluded.expected,candidates=excluded.candidates,inserted=excluded.inserted,source_id=excluded.source_id''',

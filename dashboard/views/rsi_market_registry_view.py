@@ -12,28 +12,29 @@ from engine.live.data.rsi_market_core import PERIODS, TF_MS, PREFIX, boundary
 from engine.live.data.rsi_market_registry import open_registry, search, get_event, registry_path, registry_status_key
 from dashboard.views.rsi_market_exhaustion_view import KINDS
 from engine.live.data.rsi_market_lifecycle import read_post, aggregate, HORIZONS, status_key as post_status_key
+from engine.live.data.rsi_market_post_rsi import status_key as post_rsi_status_key
 
 
 def stamp(ms):
     return datetime.fromtimestamp(ms/1000,timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')
 
 
-def plot_event(payload,low,high,post=None):
+def plot_event(payload,low,high,post=None,post_origin="PENDING"):
     from dashboard.views.rsi_market_quality_view import render_quality
-    render_quality(payload['event'],payload['evidence'],low,high,post=post or (),key='rsi_registry_quality',exact=True)
+    render_quality(payload['event'],payload['evidence'],low,high,post=post or (),key='rsi_registry_quality',exact=True,post_origin=post_origin)
 
 
 def render_registry(host='127.0.0.1',port=6379,db=0):
-    st.markdown('## Exhaustion Event Registry · V3.3')
+    st.markdown('## Exhaustion Event Registry · V3.3.1')
     st.caption('Candidatos únicos archivados desde la primera observación. Evidencia PRE congelada; POST oculto por defecto. Fechas UTC.')
     if st.button('Actualizar registro',key='rsi_reg_refresh'): pass  # clicking triggers a rerun
     try:
         client=redis.Redis(host=host,port=port,db=db,decode_responses=True,socket_timeout=3,socket_connect_timeout=2)
-        raw=client.mget([f'{PREFIX}:status']+[registry_status_key(tf) for tf in TF_MS]+[post_status_key(tf) for tf in TF_MS]); worker=json.loads(raw[0]) if raw[0] else {}
+        raw=client.mget([f'{PREFIX}:status']+[registry_status_key(tf) for tf in TF_MS]+[post_status_key(tf) for tf in TF_MS]+[post_rsi_status_key(tf) for tf in TF_MS]); worker=json.loads(raw[0]) if raw[0] else {}
         if not worker.get('registry_enabled') or worker.get('phase')!='RUNNING': st.warning('Registro en vivo no confirmado como activo. El histórico guardado sigue disponible.')
         now=int(time.time()*1000)
         with st.expander('Estado de persistencia por timeframe'):
-            for tf,r,pr in zip(TF_MS,raw[1:1+len(TF_MS)],raw[1+len(TF_MS):]):
+            for tf,r,pr,rr in zip(TF_MS,raw[1:1+len(TF_MS)],raw[1+len(TF_MS):1+2*len(TF_MS)],raw[1+2*len(TF_MS):]):
                 info=json.loads(r) if r else {}
                 if tf not in worker.get('active_tfs',[]): st.caption(f'{tf}: no activo'); continue
                 if not info or info.get('phase')!='OK' or info.get('close_ms')!=boundary(now,tf):
@@ -42,6 +43,9 @@ def render_registry(host='127.0.0.1',port=6379,db=0):
                 pi=json.loads(pr) if pr else {}
                 if not worker.get('post_enabled') or pi.get('phase')!='OK' or pi.get('close_ms')!=boundary(now,tf): st.warning(f'{tf} POST: {pi.get("error", "pendiente, desactivado o atrasado")}')
                 else: st.caption(f'{tf} POST: OK · {stamp(pi["close_ms"])}')
+                ri=json.loads(rr) if rr else {}
+                if not worker.get('post_rsi_enabled') or ri.get('phase')!='OK' or ri.get('close_ms')!=boundary(now,tf): st.warning(f'{tf} RSI POST: {ri.get("error", "pendiente, desactivado o atrasado")}')
+                else: st.caption(f'{tf} RSI POST: OK · lote {ri["processed"]} · pendientes {ri["pending"]}')
     except (redis.RedisError,ValueError) as exc:
         st.warning(f'No se pudo verificar estado en vivo: {exc}')
     path=registry_path()
@@ -102,21 +106,26 @@ def render_registry(host='127.0.0.1',port=6379,db=0):
             payload=get_event(conn,selected)
             show_post=st.checkbox('Mostrar POST del evento',value=False,key=f'rsi_show_post_{selected}')
             tracking,post,results=read_post(conn,selected) if show_post else (None,[],[])
+            origin='PENDING'
+            if show_post:
+                from engine.live.data.rsi_market_post_rsi import read_followup
+                origin,series=read_followup(conn,selected,post)
+                post=series+post[len(series):]
         e=payload['event']; ctx=payload['observation_context']
         st.caption(f'Confirmación: {stamp(e["confirmed_ms"])} · Primera observación: {stamp(payload["first_seen_ms"])} · Cierre observado: {stamp(payload["observed_close_ms"])}')
         if payload['discovery']=='LATE_OBSERVATION': st.warning('Observación tardía: no equivale a haber detectado el evento en vivo al confirmarse.')
         cols=st.columns(3)
         for col,label,val in zip(cols,['RSI mercado al observar','RSI activo al observar','Percentil al observar'],[ctx['market_rsi'],ctx['symbol_rsi'],ctx['percentile']]): col.metric(label,'—' if val is None else f'{val:.2f}')
         st.caption(f'Contexto del cierre observado, no necesariamente de confirmación · cobertura {ctx["market_valid"]}/{ctx["expected"]} · detector V3')
-        plot_event(payload,low,high,post if show_post else None)
+        plot_event(payload,low,high,post if show_post else None,post_origin=origin)
         if show_post:
-            st.caption('POST: velas cerradas consecutivas desde la confirmación. RSI POST no almacenado; el RSI PRE es el original. Referencia = cierre de confirmación, no precio ejecutable. Eventos tardíos son descriptivos.')
+            st.caption('POST: velas cerradas consecutivas desde la confirmación. RSI POST continuado cuando hay estado verificable; el RSI PRE es el original. Referencia = cierre de confirmación, no precio ejecutable. Eventos tardíos son descriptivos.')
             if tracking is None: st.info('Seguimiento aún no inicializado.')
             else:
                 st.write(f'Estado: {tracking["state"]} · {tracking["contiguous"]}/120 velas consecutivas · precio de referencia {tracking["reference"]:.8g}')
                 if results: st.dataframe(pd.DataFrame(results).round(4),hide_index=True,width='stretch')
                 else: st.info('Todavía no se completó el primer horizonte de 5 velas.')
-                st.download_button('JSON POST del evento',json.dumps(dict(tracking=tracking,bars=post,metrics=results),ensure_ascii=False,indent=2).encode(),'rsi_event_post.json','application/json',key='rsi_post_json')
+                st.download_button('JSON POST del evento',json.dumps(dict(tracking=tracking,bars=post,metrics=results,rsi_origin=origin),ensure_ascii=False,indent=2).encode(),'rsi_event_post.json','application/json',key='rsi_post_json')
         st.download_button('JSON del evento + evidencia',json.dumps(payload,ensure_ascii=False,indent=2).encode(),'rsi_event.json','application/json',key='rsi_reg_json')
         st.caption('La línea amarilla indica confirmación. El gráfico usa la evidencia original registrada, sin recalcular RSI ni consultar Redis. El POST solo se muestra al activarlo.')
     except (sqlite3.Error,OSError,ValueError,KeyError) as exc:
