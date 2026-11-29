@@ -2,6 +2,7 @@
 import math
 import shutil
 import sqlite3
+import time
 from contextlib import closing
 from statistics import mean
 from engine.live.data.rsi_market_core import TF_MS
@@ -109,7 +110,10 @@ def observations(event,pre,post,low=15,high=85):
 
 class PostRSI:
     def __init__(self,registry,batch=400): self.registry=registry; self.batch=batch
-    def advance(self,tf,target):
+    def advance(self,tf,target,*,limit=None,budget_s=None):
+        limit=self.batch if limit is None else min(self.batch,limit)
+        if limit<1 or (budget_s is not None and budget_s<=0): raise ValueError("Invalid batch budget")
+        started=time.monotonic()
         reg=self.registry
         if shutil.disk_usage(reg.path.parent).free<reg.min_free or reg.size()>=reg.max_bytes: raise OSError('POST RSI paused: storage guard')
         with closing(sqlite3.connect(reg.path,timeout=3)) as c:
@@ -118,9 +122,10 @@ class PostRSI:
             condition='t.tf=? AND t.updated_close_ms<=? AND (f.event_id IS NULL OR t.contiguous>f.contiguous OR t.state!=f.state)'
             query='FROM post_tracking t LEFT JOIN post_rsi_followup f ON f.event_id=t.event_id WHERE '+condition
             with c:
-                rows=c.execute('SELECT t.event_id '+query+' ORDER BY t.updated_close_ms,t.event_id LIMIT ?',(tf,target,self.batch)).fetchall()
-                counts={}
+                rows=c.execute('SELECT t.event_id '+query+' ORDER BY CASE WHEN f.event_id IS NULL THEN 0 ELSE 1 END,t.updated_close_ms,t.event_id LIMIT ?',(tf,target,limit)).fetchall()
+                counts={}; processed=0
                 for row in rows:
+                    if processed and budget_s is not None and time.monotonic()-started>=budget_s: break
                     eid=row['event_id']; payload=unpack(c.execute('SELECT payload FROM events WHERE event_id=?',(eid,)).fetchone()[0]); e=payload['event']; pre=payload['evidence']
                     from engine.live.data.rsi_market_lifecycle import read_post
                     tracking,path,_=read_post(c,eid)
@@ -133,9 +138,9 @@ class PostRSI:
                         series=continue_rsi(e,pre,path,seed); obs=observations(e,pre,series); values=[x['rsi'] for x in series]
                     else: origin='UNAVAILABLE'; values=[]; obs=None
                     c.execute('INSERT INTO post_rsi_followup VALUES (?,?,?,?,?) ON CONFLICT(event_id) DO UPDATE SET contiguous=excluded.contiguous,state=excluded.state,origin=excluded.origin,payload=excluded.payload',(eid,tracking['contiguous'],tracking['state'],origin,pack(dict(values=values,observations=obs,thresholds=dict(low=15,high=85)))))
-                    counts[origin]=counts.get(origin,0)+1
+                    counts[origin]=counts.get(origin,0)+1; processed+=1
                 pending=c.execute('SELECT COUNT(*) '+query,(tf,target)).fetchone()[0]
-        return dict(processed=len(rows),pending=pending,origins=counts)
+        return dict(processed=processed,pending=pending,origins=counts)
 
 def read_followup(conn,event_id,post):
     if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='post_rsi_followup'").fetchone(): return 'PENDING',[]

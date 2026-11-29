@@ -52,6 +52,7 @@ class Worker:
         self.client=client; self.symbols=symbols; self.archive=archive
         self.exhaustion=exhaustion; self.registry=registry; self.lifecycle=lifecycle; self.post_rsi=post_rsi
         self.settle=settle; self.retry=retry; self.state={}; self.source_id=None
+        self.post_ready={}; self.post_pending={}; self.backlog_last=None; self.backlog_cursor=0
     def status(self,phase,**kwargs):
         self.client.set(f'{PREFIX}:status',json.dumps(dict(phase=phase,updated_ms=int(time.time()*1000),**kwargs)),ex=45)
     def tick(self,now_ms):
@@ -65,7 +66,8 @@ class Worker:
         source_id=status.get('service_id')
         if source_id!=self.source_id:
             self.state.clear(); self.source_id=source_id
-        self.status('RUNNING',active_tfs=active,expected_symbols=len(self.symbols),producer_symbols=status.get('symbols'),source_id=source_id,exhaustion_enabled=self.exhaustion,registry_enabled=self.exhaustion and self.registry is not None,post_enabled=self.lifecycle is not None,post_rsi_enabled=self.post_rsi is not None)
+            self.post_ready.clear(); self.post_pending.clear(); self.backlog_last=None; self.backlog_cursor=0
+        self.status('RUNNING',active_tfs=active,expected_symbols=len(self.symbols),producer_symbols=status.get('symbols'),source_id=source_id,exhaustion_enabled=self.exhaustion,registry_enabled=self.exhaustion and self.registry is not None,post_enabled=self.lifecycle is not None,post_rsi_enabled=self.post_rsi is not None,post_rsi_backlog_enabled=self.post_rsi is not None and self.lifecycle is not None)
         for tf in sorted(active,key=lambda t: TF_MS[t],reverse=True):
             target=boundary(now_ms,tf,self.settle*1000)
             state=self.state.get(tf)
@@ -123,18 +125,40 @@ class Worker:
                     LOG.exception('POST update failed for %s; live scanner continues',tf)
                 self.client.set(post_status_key(tf),json.dumps(info))
             if self.post_rsi is not None and self.lifecycle is not None and info.get('phase')!='OK':
+                self.post_ready.pop(tf,None); self.post_pending.pop(tf,None)
                 self.client.set(post_rsi_status_key(tf),json.dumps(dict(phase='WAITING_FOR_POST',close_ms=target,updated_ms=int(time.time()*1000))))
             if self.post_rsi is not None and self.lifecycle is not None and info.get('phase')=='OK':
-                try:
-                    follow=self.post_rsi.advance(tf,target)
-                    ri=dict(phase='OK',close_ms=target,updated_ms=int(time.time()*1000),**follow)
-                    LOG.info('POST RSI %s close=%s %s',tf,target,follow)
-                except Exception as exc:
-                    ri=dict(phase='ERROR',close_ms=target,updated_ms=int(time.time()*1000),error=str(exc))
-                    LOG.exception('POST RSI failed for %s; previous layers continue',tf)
-                self.client.set(post_rsi_status_key(tf),json.dumps(ri))
+                self.post_ready[tf]=target
+                self._post_batch(tf,target,backlog=False)
             state['published']=True
             LOG.info('%s close=%s coverage=%s/%s',tf,target,len(rows),len(self.symbols))
+
+        self.drain_backlog(active,now_ms)
+
+    def _post_batch(self,tf,target,backlog):
+        try:
+            follow=(self.post_rsi.advance(tf,target,limit=100,budget_s=1.0)
+                    if backlog else self.post_rsi.advance(tf,target))
+            self.post_pending[tf]=follow['pending']
+            ri=dict(phase='OK',close_ms=target,updated_ms=int(time.time()*1000),mode='BACKLOG' if backlog else 'CLOSE',**follow)
+            LOG.info('POST RSI %s close=%s %s',tf,target,ri)
+        except Exception as exc:
+            self.post_pending[tf]=None  # retry, do not block the scanner
+            ri=dict(phase='ERROR',close_ms=target,updated_ms=int(time.time()*1000),error=str(exc),mode='BACKLOG' if backlog else 'CLOSE')
+            LOG.exception('POST RSI failed for %s; previous layers continue',tf)
+        self.client.set(post_rsi_status_key(tf),json.dumps(ri))
+
+    def drain_backlog(self,active,now_ms):
+        # Called only after READY/live checks and live close processing. No market history reads.
+        if self.post_rsi is None or self.lifecycle is None: return
+        if self.backlog_last is not None and now_ms-self.backlog_last<15000: return
+        order=list(TF_MS)
+        for offset in range(len(order)):
+            idx=(self.backlog_cursor+offset)%len(order); tf=order[idx]
+            if tf not in active or tf not in self.post_ready or self.post_pending.get(tf)==0: continue
+            self.backlog_last=now_ms; self.backlog_cursor=(idx+1)%len(order)
+            self._post_batch(tf,self.post_ready[tf],backlog=True)
+            break
 
 
 def main():

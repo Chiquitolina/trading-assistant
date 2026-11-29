@@ -140,13 +140,13 @@ def open_registry(path=None):
         yield conn
 
 
-def search(conn, start, end, tf=None, period=None, kinds=KINDS, symbol='', low=15, high=85,
-           extreme=True, require_all=False, page=0, limit=100):
-    if start>=end or not 0<=low<high<=100 or page<0 or not 1<=limit<=200:
+def event_filter(start, end, tf=None, period=None, kinds=KINDS, symbol='', low=15, high=85,
+                 extreme=True, require_all=False):
+    if start>=end or not 0<=low<high<=100:
         raise ValueError('invalid registry filters')
     if tf is not None and tf not in TF_MS or period is not None and period not in PERIODS or any(k not in KINDS for k in kinds):
         raise ValueError('invalid event filter')
-    if not kinds: return 0,[]
+    if not kinds: return " WHERE 0",[]
     clauses=['first_seen_ms>=?','first_seen_ms<?','kind IN ('+','.join('?' for _ in kinds)+')']; args=[start,end,*kinds]
     if tf: clauses.append('tf=?'); args.append(tf)
     if period: clauses.append('period=?'); args.append(period)
@@ -157,6 +157,13 @@ def search(conn, start, end, tf=None, period=None, kinds=KINDS, symbol='', low=1
         else:
             clauses.append("((kind='BEARISH_DIVERGENCE' AND first_rsi>=?) OR (kind='BULLISH_DIVERGENCE' AND first_rsi<=?) OR (kind='UPPER_PLATEAU' AND min_rsi>=?) OR (kind='LOWER_PLATEAU' AND max_rsi<=?))"); args.extend([high,low,high,low])
     where=' WHERE '+' AND '.join(clauses)
+    return where,args
+
+
+def search(conn, start, end, tf=None, period=None, kinds=KINDS, symbol='', low=15, high=85,
+           extreme=True, require_all=False, page=0, limit=100):
+    if page<0 or not 1<=limit<=200: raise ValueError('invalid registry pagination')
+    where,args=event_filter(start,end,tf,period,kinds,symbol,low,high,extreme,require_all)
     total=conn.execute('SELECT COUNT(*) FROM events'+where,args).fetchone()[0]
     data=conn.execute('SELECT event_id,symbol,tf,period,kind,confirmed_ms,first_seen_ms,observed_close_ms,first_rsi,price_change_pct,rsi_change FROM events'+where+' ORDER BY first_seen_ms DESC,event_id LIMIT ? OFFSET ?',args+[limit,page*limit])
     return total,[dict(r) for r in data]
