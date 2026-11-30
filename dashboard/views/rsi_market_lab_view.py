@@ -35,7 +35,7 @@ def valid_snapshot(s,tf,source,now):
 
 
 def render_rsi_market_lab(host='127.0.0.1',port=6379,db=0):
-    mode=st.radio('Modo RSI Market Lab',['Live Monitor','Historical Replay','Exhaustion Scanner','RSI Structures V3.4','RSI Extreme Reaction V3.5'],horizontal=True,key='rsi_market_mode')
+    mode=st.radio('Modo RSI Market Lab',['Live Monitor','Historical Replay','Exhaustion Scanner','RSI Structures V3.4','RSI Extreme Reaction V3.5','RSI Backtesting V3.5.1'],horizontal=True,key='rsi_market_mode')
     if mode=='Historical Replay':
         from dashboard.views.rsi_market_replay_view import render_replay
         render_replay()
@@ -53,6 +53,9 @@ def render_rsi_market_lab(host='127.0.0.1',port=6379,db=0):
     elif mode=='RSI Extreme Reaction V3.5':
         from dashboard.views.rsi_market_extreme_view import render_extreme
         render_extreme()
+    elif mode=='RSI Backtesting V3.5.1':
+        from dashboard.views.rsi_market_backtest_v351_view import render_backtest
+        render_backtest()
     else:
         _render_live(host,port,db)
 
