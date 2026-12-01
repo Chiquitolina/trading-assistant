@@ -90,13 +90,13 @@ def detect_series(symbol, tf, period, bars, rsi):
     return sorted(events,key=lambda e:(e['confirmed_ms'],e['event_id']))
 
 
-def scan_bars(symbol,tf,bars,with_evidence=False):
+def scan_bars(symbol,tf,bars,with_evidence=False,*,series_by_period=None):
     prices=[b['close'] for b in bars]
     eligible=[]; events=[]; evidence={}; seeds={}
     for p in PERIODS:
         if len(bars)<minimum_bars(p): continue
         eligible.append(p)
-        series=wilder(prices,p)
+        series=series_by_period[p] if series_by_period is not None else wilder(prices,p)
         found=detect_series(symbol,tf,p,bars,series)
         events.extend(found)
         if with_evidence and found:

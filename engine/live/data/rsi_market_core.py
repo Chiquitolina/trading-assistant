@@ -71,14 +71,14 @@ def closed_suffix(raw, symbol, tf, close_ms):
     return result[::-1]
 
 
-def summarize(symbol, tf, bars):
+def summarize(symbol, tf, bars, *, series_by_period=None):
     if not bars: return None
     prices=[b['close'] for b in bars]
     last=bars[-1]
     row={'symbol':symbol,'price':prices[-1],'bars':len(bars),
          'quote_volume':last['quote_volume']}
     for p in PERIODS:
-        series=wilder(prices,p)
+        series=series_by_period[p] if series_by_period is not None else wilder(prices,p)
         row[f'rsi_{p}']=series[-1]
         row[f'delta_{p}']=series[-1]-series[-2] if len(series)>1 and series[-1] is not None and series[-2] is not None else None
     for label,ms in [('1h',3600000),('4h',14400000),('24h',86400000)]:

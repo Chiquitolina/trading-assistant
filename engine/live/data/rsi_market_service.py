@@ -1,5 +1,5 @@
-"""Independent read-only market-data consumer; writes only rsi-market:v1 and rsi-market:v3:exhaustion keys.
-Polling canonical history at closed boundaries avoids stream cursor loss on restart.
+"""V3.4.1: prioritized closed-candle scanner and bounded research lane.
+One process, one SQLite writer, independent lease/health supervision.
 """
 import argparse
 import gzip
@@ -9,9 +9,12 @@ import os
 from pathlib import Path
 import sqlite3
 import time
+import queue
+import threading
+import uuid
 
 from engine.live.data.redis_market_data_protocol import history_key, STATUS_KEY, HEARTBEAT_KEY, REPLAY_CLOCK_KEY
-from engine.live.data.rsi_market_core import TF_MS, PREFIX, PERIODS, boundary, closed_suffix, summarize, snapshot_key, metrics
+from engine.live.data.rsi_market_core import TF_MS, PREFIX, PERIODS, boundary, closed_suffix, summarize, snapshot_key, metrics, wilder
 
 from engine.live.data.rsi_market_exhaustion import scan_bars, build_snapshot, exhaustion_key
 from engine.live.data.rsi_market_registry import Registry, registry_status_key, GIB, registry_path
@@ -34,7 +37,7 @@ def load_symbols(path):
 class Archive:
     def __init__(self,path,days):
         path=Path(path); path.parent.mkdir(parents=True,exist_ok=True)
-        self.db=sqlite3.connect(path)
+        self.db=sqlite3.connect(path,check_same_thread=False)  # exclusive research-lane ownership
         self.db.execute('PRAGMA journal_mode=WAL')
         self.db.execute('CREATE TABLE IF NOT EXISTS snapshots(tf TEXT, close_ms INTEGER, payload BLOB, PRIMARY KEY(tf,close_ms))')
         self.days=days
@@ -48,107 +51,278 @@ class Archive:
                 self.db.execute('DELETE FROM snapshots WHERE close_ms<?',(now-self.days*86400000,)); self.last_prune=now
 
 
+PERF_PREFIX='rsi-market:v341'
+
+
 class Worker:
-    def __init__(self,client,symbols,archive=None,settle=8,retry=20,exhaustion=False,registry=None,lifecycle=None,post_rsi=None,structures=None):
+    def __init__(self,client,symbols,archive=None,settle=8,retry=20,exhaustion=False,registry=None,lifecycle=None,post_rsi=None,structures=None,*,async_research=False,queue_size=8):
         self.client=client; self.symbols=symbols; self.archive=archive
         self.exhaustion=exhaustion; self.registry=registry; self.lifecycle=lifecycle; self.post_rsi=post_rsi; self.structures=structures
         self.settle=settle; self.retry=retry; self.state={}; self.source_id=None
         self.post_ready={}; self.post_pending={}; self.backlog_last=None; self.backlog_cursor=0
-    def status(self,phase,**kwargs):
-        self.client.set(f'{PREFIX}:status',json.dumps(dict(phase=phase,updated_ms=int(time.time()*1000),**kwargs)),ex=45)
-    def tick(self,now_ms):
+        self.async_research=async_research; self.jobs=queue.Queue(maxsize=queue_size)
+        self.stop=threading.Event(); self.thread=None; self.run_id=uuid.uuid4().hex
+        self.health_lock=threading.RLock(); self.status_payload={}; self.fast_at=time.monotonic(); self.research_at=self.fast_at
+        self.fast_stage='STARTING'; self.research_stage='IDLE'; self.research_job=None; self.accepted=0; self.finished=0; self.failed=0; self.submission_seq=0
+        self.backpressure_since=None; self.research_timings={}; self.research_stage_started=self.research_at
+        self.last_live={}; self.gap_counts={}; self.research_source=None; self.recovery_checked=set()
+    def progress(self,stage):
+        with self.health_lock:
+            self.fast_at=time.monotonic(); self.fast_stage=stage
+            if stage=='RESEARCH_BACKPRESSURE':
+                if self.backpressure_since is None: self.backpressure_since=self.fast_at
+            else: self.backpressure_since=None
+    def research_progress(self,stage):
+        with self.health_lock:
+            now=time.monotonic()
+            if self.research_job is not None and self.research_stage!='IDLE':
+                self.research_timings[self.research_stage]=round((now-self.research_stage_started)*1000)
+            self.research_at=now; self.research_stage_started=now; self.research_stage=stage
+    def producer(self):
         status_raw,heartbeat,replay=self.client.mget([STATUS_KEY,HEARTBEAT_KEY,REPLAY_CLOCK_KEY])
-        if replay:
-            self.status('REPLAY_BLOCKED'); return
+        if replay: return 'REPLAY_BLOCKED',{}
         status=json.loads(status_raw) if status_raw else {}
-        if not heartbeat or status.get('phase')!='READY' or not status.get('running'):
-            self.status('WAITING_FOR_PRODUCER',producer_phase=status.get('phase')); return
+        if not heartbeat or status.get('phase')!='READY' or not status.get('running'): return 'WAITING_FOR_PRODUCER',status
+        return 'RUNNING',status
+    def status(self,phase,**kwargs):
+        with self.health_lock:
+            self.status_payload=dict(phase=phase,**kwargs)
+            self._write_health()
+    def _write_health(self,producer=None):
+        # Caller holds health_lock; refresh is independent of research work.
+        now=time.monotonic(); ms=int(time.time()*1000)
+        payload=dict(self.status_payload)
+        if not payload: payload={'phase':'STARTING'}
+        if producer is not None:
+            phase,source=producer
+            if phase!='RUNNING': payload.update(phase=phase,producer_phase=source.get('phase'))
+            elif payload.get('phase')=='RUNNING' and payload.get('source_id')!=source.get('service_id'): payload['phase']='SOURCE_CHANGED'
+        fast_age=round(now-self.fast_at,3); research_age=round(now-self.research_at,3)
+        if payload.get('phase')=='RUNNING' and fast_age>45: payload['phase']='STALLED'
+        if payload.get('phase')=='RUNNING' and self.backpressure_since is not None and now-self.backpressure_since>5: payload['phase']='BACKPRESSURE'
+        health=dict(version='3.4.1',run_id=self.run_id,updated_ms=ms,phase=payload['phase'],fast_stage=self.fast_stage,fast_progress_age_s=fast_age,research_stage=self.research_stage,research_progress_age_s=research_age,research_stalled=(self.research_job is not None or self.research_stage=='BACKLOG') and self.research_stage!='WAITING_FOR_PRODUCER' and research_age>60,research_job=self.research_job,queue_depth=self.jobs.qsize(),queue_capacity=self.jobs.maxsize,accepted=self.accepted,finished=self.finished,failed=self.failed,async_research=self.async_research)
+        self.client.set(f'{PREFIX}:status',json.dumps(dict(payload,updated_ms=ms,worker_version='3.4.1',fast_stage=self.fast_stage,research_queue=health['queue_depth'])),ex=45)
+        self.client.set(f'{PERF_PREFIX}:health',json.dumps(health),ex=45)
+    def heartbeat(self):
+        gate=self.producer()
+        with self.health_lock: self._write_health(gate)
+    def start_research(self):
+        if self.async_research and self.thread is None:
+            self.thread=threading.Thread(target=self._research_loop,name='rsi-research',daemon=True); self.thread.start()
+    def _research_loop(self):
+        while not self.stop.is_set() or not self.jobs.empty():
+            try:
+                phase,producer=self.producer()
+                if phase!='RUNNING':
+                    self.research_progress('WAITING_FOR_PRODUCER')
+                    if self.stop.wait(.5): break
+                    continue
+                try: job=self.jobs.get(timeout=.25)
+                except queue.Empty:
+                    self.research_progress('IDLE')
+                    # Only the research lane owns post_pending/backlog state.
+                    if producer.get('service_id')==self.research_source:
+                        self.research_progress('BACKLOG')
+                        self.drain_backlog(list(self.post_ready),int(time.time()*1000))
+                        self.research_progress('IDLE')
+                    continue
+                try:
+                    with self.health_lock: self.research_job={'tf':job[0],'close_ms':job[1],'source_id':job[2],'job_seq':job[-1]}
+                    while True:
+                        try: ready=self.producer()[0]=='RUNNING'
+                        except Exception: ready=False; LOG.exception('Research gate unavailable')
+                        if ready: break
+                        self.research_progress('WAITING_FOR_PRODUCER')
+                        if self.stop.wait(.5):
+                            LOG.error('Shutdown with unprocessed captured job tf=%s close=%s',job[0],job[1]); return
+                    self._execute_job(job)
+                finally:
+                    with self.health_lock: self.research_job=None
+                    self.jobs.task_done()
+            except Exception:
+                LOG.exception('Research lane loop failed')
+                if self.stop.wait(1): break
+    def _submit(self,job):
+        if not self.async_research:
+            with self.health_lock: self.accepted+=1
+            self._execute_job(job); return
+        # Bounded queue: never silently evict a captured close. Backpressure is visible.
+        while not self.stop.is_set():
+            try:
+                self.jobs.put(job,timeout=.25)
+                with self.health_lock: self.accepted+=1
+                self.progress('DISPATCHED'); return
+            except queue.Full:
+                self.progress('RESEARCH_BACKPRESSURE')
+        raise RuntimeError('Research lane stopped before accepting captured close')
+    def _execute_job(self,job):
+        tf,target,source_id,snapshot,exhaustion,scans,post_bars,seq=job
+        with self.health_lock:
+            self.research_job={'tf':tf,'close_ms':target,'source_id':source_id,'job_seq':seq}; self.research_timings={}
+        started=time.monotonic(); ok=True; stages={}
+        try:
+            if self.research_source!=source_id:
+                self.post_ready.clear(); self.post_pending.clear(); self.backlog_last=None; self.backlog_cursor=0; self.research_source=source_id
+            self.research_progress('ARCHIVE')
+            if self.archive:
+                try: self.archive.save(snapshot); stages['archive']='OK'
+                except Exception:
+                    ok=False; stages['archive']='ERROR'; LOG.exception('Archive save failed for %s',tf)
+            self.research_progress('REGISTRY')
+            if exhaustion is not None and self.registry is not None:
+                try:
+                    inserted=self.registry.save(exhaustion,scans,snapshot)
+                    info=dict(phase='OK',close_ms=target,updated_ms=int(time.time()*1000),inserted=inserted,candidates=len(exhaustion['events']))
+                    LOG.info('Registry %s close=%s inserted=%s',tf,target,inserted)
+                except Exception as exc:
+                    ok=False; info=dict(phase='ERROR',close_ms=target,updated_ms=int(time.time()*1000),error=str(exc)); LOG.exception('Registry save failed for %s',tf)
+                self.client.set(registry_status_key(tf),json.dumps(info)); stages['registry']=info['phase']
+            stages.update(self._follow(tf,target,source_id,post_bars,snapshot['generated_ms']))
+            ok=ok and all(v=='OK' for v in stages.values())
+        except Exception:
+            ok=False; LOG.exception('Research job failed %s close=%s',tf,target)
+        finally:
+            ms=int(time.time()*1000)
+            self.research_progress('IDLE')
+            with self.health_lock:
+                stage_ms=dict(self.research_timings); self.finished+=1; self.failed+=int(not ok); self.research_job=None
+            self.client.set(f'{PERF_PREFIX}:research:{tf}',json.dumps(dict(phase='OK' if ok else 'ERROR',run_id=self.run_id,source_id=source_id,close_ms=target,updated_ms=ms,lag_ms=ms-target,duration_ms=round((time.monotonic()-started)*1000),stages=stages,stage_ms=stage_ms,job_seq=seq)))
+    def audit_previous_run(self,active):
+        # Persist last known unmatched/failed previous-run watermark before overwriting it.
+        # This is an audit marker, not a replay or a claim of exact lost-job counts.
+        for tf in active:
+            if tf in self.recovery_checked: continue
+            a,b=self.client.mget([f'{PERF_PREFIX}:live:{tf}',f'{PERF_PREFIX}:research:{tf}'])
+            live=json.loads(a) if a else {}; research=json.loads(b) if b else {}
+            if live.get('job_seq') is not None and live.get('run_id')!=self.run_id:
+                if live.get('run_id')!=research.get('run_id') or live.get('job_seq')!=research.get('job_seq') or research.get('phase')!='OK':
+                    marker=dict(phase='UNVERIFIED_PREVIOUS_RESEARCH',detected_ms=int(time.time()*1000),live=live,research=research or None)
+                    self.client.set(f'{PERF_PREFIX}:recovery:{tf}',json.dumps(marker))
+                    LOG.warning('Prior research watermark not confirmed tf=%s close=%s',tf,live.get('close_ms'))
+            self.recovery_checked.add(tf)
+
+    def tick(self,now_ms):
+        self.progress('CHECK_PRODUCER')
+        phase,status=self.producer()
+        if phase!='RUNNING':
+            self.status(phase,producer_phase=status.get('phase')); return
         active=[t for t in TF_MS if t in [str(x).lower() for x in status.get('timeframes',[])]]
         source_id=status.get('service_id')
         if source_id!=self.source_id:
             self.state.clear(); self.source_id=source_id
-            self.post_ready.clear(); self.post_pending.clear(); self.backlog_last=None; self.backlog_cursor=0
+        self.audit_previous_run(active)
         self.status('RUNNING',active_tfs=active,expected_symbols=len(self.symbols),producer_symbols=status.get('symbols'),source_id=source_id,exhaustion_enabled=self.exhaustion,registry_enabled=self.exhaustion and self.registry is not None,post_enabled=self.lifecycle is not None,post_rsi_enabled=self.post_rsi is not None,post_rsi_backlog_enabled=self.post_rsi is not None and self.lifecycle is not None,structures_enabled=self.structures is not None)
-        for tf in sorted(active,key=lambda t: TF_MS[t],reverse=True):
-            target=boundary(now_ms,tf,self.settle*1000)
+        self.start_research()
+        for tf in sorted(active,key=lambda t: TF_MS[t]):
+            # Production rechecks the current clock; don't start a slower scan if a 1m close is due.
+            clock=int(time.time()*1000) if self.async_research else now_ms
+            if tf!='1m' and '1m' in active:
+                current_1m=boundary(clock,'1m',self.settle*1000)
+                if self.state.get('1m',{}).get('target',-1)<current_1m: break
+                if self.async_research and current_1m+TF_MS['1m']+self.settle*1000-clock<5000: break
+            target=boundary(clock,tf,self.settle*1000)
             state=self.state.get(tf)
             if state and state['target']==target:
-                if state.get('published') and (all(s in state['rows'] and state['rows'][s]['bars']>max(PERIODS) for s in self.symbols) or now_ms-state['attempt']<self.retry*1000): continue
+                if not state.get('inflight') and state.get('published') and (all(s in state['rows'] and state['rows'][s]['bars']>max(PERIODS) and (not self.exhaustion or s in state['scans']) for s in self.symbols) or clock-state['attempt']<self.retry*1000): continue
             else:
+                if state and state.get('inflight'):
+                    LOG.warning('Unfinished scan superseded tf=%s old=%s new=%s',tf,state['target'],target)
                 state={'target':target,'rows':{},'attempt':0,'scans':{}}; self.state[tf]=state
-            pending=[s for s in self.symbols if s not in state['rows'] or state['rows'][s]['bars']<=max(PERIODS)]
-            post_bars={}
-            for start in range(0,len(pending),32):
-                group=pending[start:start+32]
+            flight=state.get('inflight')
+            if flight is None:
+                pending=[s for s in self.symbols if s not in state['rows'] or state['rows'][s]['bars']<=max(PERIODS) or (self.exhaustion and s not in state['scans'])]
+                flight=dict(pending=pending,offset=0,bars={},read_s=0.,compute_s=0.,started=time.monotonic())
+                state['inflight']=flight
+            pending=flight['pending']; post_bars=flight['bars']; started=flight['started']
+            for start in range(flight['offset'],len(pending),32):
+                if self.async_research and tf!='1m' and '1m' in active and self.state.get('1m',{}).get('target',-1)<boundary(int(time.time()*1000),'1m',self.settle*1000):
+                    # Cooperative yield: preserve the exact-target work and resume after 1m.
+                    self.progress(f'YIELD:{tf}:{start}/{len(pending)}'); return
+                self.progress(f'SCAN:{tf}:{start}/{len(pending)}')
+                group=pending[start:start+32]; t=time.monotonic()
                 pipe=self.client.pipeline(transaction=False)
-                for s in group: pipe.lrange(history_key(s,tf),0,-1)
-                for s,raw in zip(group,pipe.execute()):
-                    bars=closed_suffix(raw,s,tf,target)
-                    if (self.lifecycle is not None or self.structures is not None) and bars: post_bars[s]=bars
-                    row=summarize(s,tf,bars)
-                    if row is not None: state['rows'][s]=row
+                for symbol in group: pipe.lrange(history_key(symbol,tf),0,-1)
+                results=pipe.execute(); flight['read_s']+=time.monotonic()-t; t=time.monotonic()
+                for symbol,raw in zip(group,results):
+                    bars=closed_suffix(raw,symbol,tf,target)
+                    if (self.lifecycle is not None or self.structures is not None) and bars: post_bars[symbol]=bars
+                    prices=[b['close'] for b in bars]; series={p:wilder(prices,p) for p in PERIODS} if bars else {}
+                    row=summarize(symbol,tf,bars,series_by_period=series)
+                    if row is not None: state['rows'][symbol]=row
+                    else: state['rows'].pop(symbol,None); state['scans'].pop(symbol,None)
                     if self.exhaustion and bars:
-                        try:
-                            state['scans'][s]=scan_bars(s,tf,bars,with_evidence=self.registry is not None)
+                        try: state['scans'][symbol]=scan_bars(symbol,tf,bars,with_evidence=self.registry is not None,series_by_period=series)
                         except Exception:
-                            state['scans'].pop(s,None)
-                            LOG.exception('Exhaustion scan failed for %s %s',s,tf)
-            state['attempt']=now_ms
-            rows=[state['rows'][s] for s in self.symbols if s in state['rows']]
-            snapshot=dict(version=1,tf=tf,close_ms=target,generated_ms=int(time.time()*1000),source_id=source_id,
-                          expected=len(self.symbols),received=len(rows),missing=[s for s in self.symbols if s not in state['rows']],
-                          rows=rows,metrics={str(p):metrics(rows,p) for p in PERIODS})
-            if self.archive: self.archive.save(snapshot)
+                            state['scans'].pop(symbol,None); LOG.exception('Exhaustion scan failed for %s %s',symbol,tf)
+                flight['compute_s']+=time.monotonic()-t; flight['offset']=start+len(group)
+            read_s=flight['read_s']; compute_s=flight['compute_s']
+            # Reject a scan spanning a replay transition or producer restart.
+            gate,latest=self.producer()
+            if gate!='RUNNING' or latest.get('service_id')!=source_id:
+                self.state.pop(tf,None); self.status(gate if gate!='RUNNING' else 'SOURCE_CHANGED',producer_phase=latest.get('phase')); return
+            state['attempt']=clock; rows=[state['rows'][s] for s in self.symbols if s in state['rows']]
+            snapshot=dict(version=1,tf=tf,close_ms=target,generated_ms=int(time.time()*1000),source_id=source_id,expected=len(self.symbols),received=len(rows),missing=[s for s in self.symbols if s not in state['rows']],rows=rows,metrics={str(p):metrics(rows,p) for p in PERIODS})
+            scans=dict(state['scans']); exhaustion=None
+            self.progress(f'PUBLISH:{tf}')
             self.client.set(snapshot_key(tf),json.dumps(snapshot,allow_nan=False,separators=(',',':')))
             if self.exhaustion:
-                try:
-                    exhaustion=build_snapshot(tf,target,source_id,len(self.symbols),state['scans'],int(time.time()*1000))
-                    if self.registry is not None:
-                        try:
-                            inserted=self.registry.save(exhaustion,state['scans'],snapshot)
-                            info=dict(phase='OK',close_ms=target,updated_ms=int(time.time()*1000),inserted=inserted,candidates=len(exhaustion['events']))
-                            LOG.info('Registry %s close=%s inserted=%s',tf,target,inserted)
-                        except Exception as exc:
-                            info=dict(phase='ERROR',close_ms=target,updated_ms=int(time.time()*1000),error=str(exc))
-                            LOG.exception('Registry save failed for %s; live scanner continues',tf)
-                        self.client.set(registry_status_key(tf),json.dumps(info))
-                    self.client.set(exhaustion_key(tf),json.dumps(exhaustion,allow_nan=False,separators=(',',':')))
-                    LOG.info('Exhaustion %s eligible=%s candidates=%s',tf,exhaustion['eligible'],len(exhaustion['events']))
-                except Exception:
-                    LOG.exception('Exhaustion snapshot failed for %s',tf)
-            if self.lifecycle is not None:
-                try:
-                    result=self.lifecycle.advance(tf,target,post_bars)
-                    info=dict(phase='OK',close_ms=target,updated_ms=int(time.time()*1000),states=result)
-                    LOG.info('POST %s close=%s states=%s',tf,target,result)
-                except Exception as exc:
-                    info=dict(phase='ERROR',close_ms=target,updated_ms=int(time.time()*1000),error=str(exc))
-                    LOG.exception('POST update failed for %s; live scanner continues',tf)
-                self.client.set(post_status_key(tf),json.dumps(info))
-            if self.post_rsi is not None and self.lifecycle is not None and info.get('phase')!='OK':
-                self.post_ready.pop(tf,None); self.post_pending.pop(tf,None)
-                self.client.set(post_rsi_status_key(tf),json.dumps(dict(phase='WAITING_FOR_POST',close_ms=target,updated_ms=int(time.time()*1000))))
-            if self.post_rsi is not None and self.lifecycle is not None and info.get('phase')=='OK':
-                self.post_ready[tf]=target
-                self._post_batch(tf,target,backlog=False)
-            if self.structures is not None:
-                try:
-                    result=self.structures.advance(tf,target,post_bars,source_id,int(time.time()*1000))
-                    structure_info=dict(phase='OK',close_ms=target,updated_ms=int(time.time()*1000),**result)
-                    LOG.info('RSI Structures %s close=%s %s',tf,target,result)
-                except Exception as exc:
-                    structure_info=dict(phase='ERROR',close_ms=target,updated_ms=int(time.time()*1000),error=str(exc))
-                    LOG.exception('RSI structures failed for %s; previous layers continue',tf)
-                self.client.set(structure_status_key(tf),json.dumps(structure_info))
-            state['published']=True
-            LOG.info('%s close=%s coverage=%s/%s',tf,target,len(rows),len(self.symbols))
-
-        self.drain_backlog(active,now_ms)
+                exhaustion=build_snapshot(tf,target,source_id,len(self.symbols),scans,int(time.time()*1000))
+                self.client.set(exhaustion_key(tf),json.dumps(exhaustion,allow_nan=False,separators=(',',':')))
+                LOG.info('Exhaustion %s eligible=%s candidates=%s',tf,exhaustion['eligible'],len(exhaustion['events']))
+            ms=int(time.time()*1000); previous=self.last_live.get(tf)
+            if previous is None:
+                prior=self.client.mget([f'{PERF_PREFIX}:live:{tf}'])[0]
+                if prior:
+                    old=json.loads(prior); previous=old.get('close_ms'); self.gap_counts[tf]=old.get('skipped_boundaries_total',0)
+            skipped=max(0,(target-previous)//TF_MS[tf]-1) if previous is not None else 0
+            self.gap_counts[tf]=self.gap_counts.get(tf,0)+skipped; self.last_live[tf]=target
+            needs_research=any(x is not None for x in (self.archive,self.registry,self.lifecycle,self.structures))
+            self.submission_seq+=1
+            seq=self.submission_seq if needs_research else None
+            live=dict(job_seq=seq,run_id=self.run_id,source_id=source_id,close_ms=target,updated_ms=ms,lag_ms=ms-target,duration_ms=round((time.monotonic()-started)*1000),redis_read_ms=round(read_s*1000),compute_ms=round(compute_s*1000),received=len(rows),expected=len(self.symbols),skipped_boundaries=skipped,skipped_boundaries_total=self.gap_counts[tf],candidates=len(exhaustion['events']) if exhaustion is not None else None)
+            self.client.set(f'{PERF_PREFIX}:live:{tf}',json.dumps(live))
+            if skipped: LOG.warning('RSI GAP %s previous=%s target=%s skipped=%s (not reconstructed)',tf,previous,target,skipped)
+            LOG.info('LIVE %s close=%s coverage=%s/%s lag_ms=%s compute_ms=%s queue=%s',tf,target,len(rows),len(self.symbols),live['lag_ms'],live['compute_ms'],self.jobs.qsize())
+            if needs_research:
+                self._submit((tf,target,source_id,snapshot,exhaustion,scans,post_bars,seq))
+            state['published']=True; state.pop('inflight',None)
+        if not self.async_research: self.drain_backlog(active,now_ms)
+        self.progress('IDLE')
+    def _follow(self,tf,target,source_id,post_bars,observed_ms):
+        stages={}
+        if self.lifecycle is not None:
+            self.research_progress("POST_PRICE")
+            try:
+                result=self.lifecycle.advance(tf,target,post_bars)
+                info=dict(phase='OK',close_ms=target,updated_ms=int(time.time()*1000),states=result)
+                LOG.info('POST %s close=%s states=%s',tf,target,result)
+            except Exception as exc:
+                info=dict(phase='ERROR',close_ms=target,updated_ms=int(time.time()*1000),error=str(exc))
+                LOG.exception('POST update failed for %s; live scanner continues',tf)
+            self.client.set(post_status_key(tf),json.dumps(info)); stages['post']=info['phase']
+        if self.post_rsi is not None and self.lifecycle is not None and info.get('phase')!='OK':
+            self.post_ready.pop(tf,None); self.post_pending.pop(tf,None)
+            self.client.set(post_rsi_status_key(tf),json.dumps(dict(phase='WAITING_FOR_POST',close_ms=target,updated_ms=int(time.time()*1000)))); stages['post_rsi']='WAITING_FOR_POST'
+        if self.post_rsi is not None and self.lifecycle is not None and info.get('phase')=='OK':
+            self.post_ready[tf]=target
+            self.research_progress("POST_RSI")
+            stages['post_rsi']=self._post_batch(tf,target,backlog=False)
+        if self.structures is not None:
+            self.research_progress("STRUCTURES")
+            try:
+                result=self.structures.advance(tf,target,post_bars,source_id,observed_ms)
+                structure_info=dict(phase='OK',close_ms=target,updated_ms=int(time.time()*1000),**result)
+                LOG.info('RSI Structures %s close=%s %s',tf,target,result)
+            except Exception as exc:
+                structure_info=dict(phase='ERROR',close_ms=target,updated_ms=int(time.time()*1000),error=str(exc))
+                LOG.exception('RSI structures failed for %s; previous layers continue',tf)
+            self.client.set(structure_status_key(tf),json.dumps(structure_info)); stages['structures']=structure_info['phase']
+        return stages
 
     def _post_batch(self,tf,target,backlog):
         try:
             follow=(self.post_rsi.advance(tf,target,limit=100,budget_s=1.0)
-                    if backlog else self.post_rsi.advance(tf,target))
+                    if backlog else (self.post_rsi.advance(tf,target,limit=400,budget_s=3.0) if self.async_research else self.post_rsi.advance(tf,target)))
             self.post_pending[tf]=follow['pending']
             ri=dict(phase='OK',close_ms=target,updated_ms=int(time.time()*1000),mode='BACKLOG' if backlog else 'CLOSE',**follow)
             LOG.info('POST RSI %s close=%s %s',tf,target,ri)
@@ -157,11 +331,12 @@ class Worker:
             ri=dict(phase='ERROR',close_ms=target,updated_ms=int(time.time()*1000),error=str(exc),mode='BACKLOG' if backlog else 'CLOSE')
             LOG.exception('POST RSI failed for %s; previous layers continue',tf)
         self.client.set(post_rsi_status_key(tf),json.dumps(ri))
+        return ri['phase']
 
     def drain_backlog(self,active,now_ms):
         # Called only after READY/live checks and live close processing. No market history reads.
         if self.post_rsi is None or self.lifecycle is None: return
-        if self.backlog_last is not None and now_ms-self.backlog_last<15000: return
+        if self.backlog_last is not None and now_ms-self.backlog_last<(2000 if self.async_research else 15000): return
         order=list(TF_MS)
         for offset in range(len(order)):
             idx=(self.backlog_cursor+offset)%len(order); tf=order[idx]
@@ -183,35 +358,61 @@ def main():
     parser.add_argument('--no-post-rsi',action='store_true',help='Disable V3.3.1 POST RSI tracking only')
     parser.add_argument('--no-post',action='store_true',help='Disable V3.2 POST tracking only')
     parser.add_argument('--no-structures',action='store_true',help='Disable independent V3.4 research')
+    parser.add_argument('--sync-research',action='store_true',help='Diagnostic fallback; research runs inline')
+    parser.add_argument('--research-queue-size',type=int,default=8)
+    parser.add_argument('--settle-seconds',type=int,default=8)
     parser.add_argument('--structures-max-mib',type=int,default=512)
     parser.add_argument('--registry-min-free-gib',type=float,default=2)
     parser.add_argument('--registry-max-gib',type=float,default=2)
     args=parser.parse_args()
     if args.registry_min_free_gib<0 or args.registry_max_gib<0.001: parser.error('invalid registry storage limits')
     if args.structures_max_mib<1: parser.error('invalid structural storage limit')
+    if not 1<=args.research_queue_size<=16 or not 0<=args.settle_seconds<=30: parser.error('invalid queue or settle settings')
     if args.retention_days<1: parser.error('retention must be >=1')
     logging.basicConfig(level=logging.INFO,format='%(asctime)s %(levelname)s %(message)s')
     client=redis.Redis(host=os.getenv('REDIS_HOST','127.0.0.1'),port=int(os.getenv('REDIS_PORT','6379')),db=int(os.getenv('REDIS_DB','0')),decode_responses=True,socket_timeout=10,socket_connect_timeout=5)
     archive=None if args.no_archive else Archive(args.archive,args.retention_days)
     registry=None if args.no_registry or args.no_exhaustion else Registry(registry_path(),int(args.registry_min_free_gib*GIB),int(args.registry_max_gib*GIB))
-    worker=Worker(client,load_symbols(args.symbols),archive,exhaustion=not args.no_exhaustion,registry=registry,lifecycle=None if args.no_post or registry is None else Lifecycle(registry),post_rsi=None if args.no_post or args.no_post_rsi or registry is None else PostRSI(registry),structures=None if args.no_structures else StructuralRegistry(min_free=int(args.registry_min_free_gib*GIB),max_bytes=args.structures_max_mib*1024**2))
-    # A single local process is expected; Redis lease prevents accidental duplicate workers.
-    lock=client.lock(f'{PREFIX}:worker-lock',timeout=180,blocking_timeout=0)
+    worker=Worker(client,load_symbols(args.symbols),archive,exhaustion=not args.no_exhaustion,registry=registry,lifecycle=None if args.no_post or registry is None else Lifecycle(registry),post_rsi=None if args.no_post or args.no_post_rsi or registry is None else PostRSI(registry),structures=None if args.no_structures else StructuralRegistry(min_free=int(args.registry_min_free_gib*GIB),max_bytes=args.structures_max_mib*1024**2),async_research=not(args.once or args.sync_research),queue_size=args.research_queue_size,settle=args.settle_seconds)
+    # Independent supervisor renews the same lease even during slow research transactions.
+    lock=client.lock(f'{PREFIX}:worker-lock',timeout=180,blocking_timeout=0,thread_local=False)
     if not lock.acquire(): raise SystemExit('RSI worker already running')
-    try:
-        while True:
+    supervisor_stop=threading.Event()
+    def supervise():
+        while not supervisor_stop.wait(5):
             try:
                 lock.reacquire()
-                worker.tick(int(time.time()*1000))
+                worker.heartbeat()
+                with worker.health_lock:
+                    stalled_fast=time.monotonic()-worker.fast_at>180 and (worker.async_research or worker.research_job is None)
+                    stalled_research=(worker.research_job is not None or worker.research_stage=='BACKLOG') and worker.research_stage!='WAITING_FOR_PRODUCER' and time.monotonic()-worker.research_at>180
+                if stalled_fast or stalled_research:
+                    LOG.error('RSI progress watchdog expired: fast=%s research=%s; fail-stop',stalled_fast,stalled_research)
+                    os._exit(4)
+            except Exception:
+                LOG.exception('RSI lease/health supervision failed; fail-stop to prevent concurrent writers')
+                os._exit(2)
+    supervisor=threading.Thread(target=supervise,name='rsi-supervisor',daemon=True); supervisor.start()
+    try:
+        while True:
+            try: worker.tick(int(time.time()*1000))
             except Exception:
                 LOG.exception('RSI worker tick failed')
                 if args.once: raise
                 try: worker.status('ERROR')
                 except Exception: pass
-                if not lock.owned(): raise SystemExit('Worker lease lost')
             if args.once: break
-            time.sleep(3)
+            time.sleep(.5 if worker.async_research else 3)
     finally:
+        worker.stop.set()
+        if worker.thread is not None:
+            worker.thread.join(timeout=30)
+            if worker.thread.is_alive():
+                LOG.error('Research shutdown timed out; exit without releasing lease early')
+                os._exit(3)
+            if not worker.jobs.empty(): LOG.error('Unfinished queued research jobs=%s; audit live/research watermarks',worker.jobs.qsize())
+        supervisor_stop.set(); supervisor.join(timeout=25)
+        if supervisor.is_alive(): os._exit(3)
         if lock.owned(): lock.release()
 
 if __name__=='__main__': main()
