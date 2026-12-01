@@ -1,4 +1,4 @@
-"""V3.4.2: adaptive 1m close, exact-window optimizations and latency telemetry.
+"""V3.4.3: independent 1m symbol readiness and early publication, exact windows.
 One process, one SQLite writer, independent lease/health supervision.
 """
 import argparse
@@ -13,6 +13,7 @@ import queue
 import threading
 import uuid
 import math
+import signal
 from collections import deque
 
 from engine.live.data.redis_market_data_protocol import history_key, last_closed_key, STATUS_KEY, HEARTBEAT_KEY, REPLAY_CLOCK_KEY
@@ -55,7 +56,11 @@ class Archive:
 
 PERF_PREFIX='rsi-market:v341'  # preserve existing audit keys and watermarks
 ADAPT_PREFIX='rsi-market:v342'
-VERSION='3.4.2'
+EARLY_PREFIX='rsi-market:v343'
+VERSION='3.4.3'
+
+def symbol_key(symbol):
+    return f'{EARLY_PREFIX}:symbol:1m:{symbol}'
 
 def latency_stats(samples):
     values=sorted(samples)
@@ -64,7 +69,7 @@ def latency_stats(samples):
 
 
 class Worker:
-    def __init__(self,client,symbols,archive=None,settle=8,retry=20,exhaustion=False,registry=None,lifecycle=None,post_rsi=None,structures=None,*,async_research=False,queue_size=8,adaptive_close=False,cache_history=True):
+    def __init__(self,client,symbols,archive=None,settle=8,retry=20,exhaustion=False,registry=None,lifecycle=None,post_rsi=None,structures=None,*,async_research=False,queue_size=8,adaptive_close=False,cache_history=True,symbol_early=False):
         self.client=client; self.symbols=symbols; self.archive=archive
         self.exhaustion=exhaustion; self.registry=registry; self.lifecycle=lifecycle; self.post_rsi=post_rsi; self.structures=structures
         self.settle=settle; self.retry=retry; self.state={}; self.source_id=None
@@ -75,6 +80,8 @@ class Worker:
         self.fast_stage='STARTING'; self.research_stage='IDLE'; self.research_job=None; self.accepted=0; self.finished=0; self.failed=0; self.submission_seq=0
         self.backpressure_since=None; self.research_timings={}; self.research_stage_started=self.research_at
         self.adaptive_close=adaptive_close; self.cache_history=cache_history
+        self.symbol_early=symbol_early and adaptive_close
+        self.early_epoch=uuid.uuid4().hex
         self.parsed_cache={}; self.readiness={}; self.latencies=deque(maxlen=180); self.latency_target=None
         self.last_live={}; self.gap_counts={}; self.research_source=None; self.recovery_checked=set()
     def progress(self,stage):
@@ -115,6 +122,7 @@ class Worker:
         self.client.set(f'{PREFIX}:status',json.dumps(dict(payload,updated_ms=ms,worker_version=VERSION,fast_stage=self.fast_stage,research_queue=health['queue_depth'])),ex=45)
         self.client.set(f'{PERF_PREFIX}:health',json.dumps(health),ex=45)
         self.client.set(f'{ADAPT_PREFIX}:health',json.dumps(dict(health,adaptive_close=self.adaptive_close,cache_history=self.cache_history)),ex=45)
+        self.client.set(f'{EARLY_PREFIX}:health',json.dumps(dict(health,adaptive_close=self.adaptive_close,cache_history=self.cache_history,symbol_early=self.symbol_early,early_epoch=self.early_epoch,source_id=self.source_id)),ex=45)
     def heartbeat(self):
         gate=self.producer()
         with self.health_lock: self._write_health(gate)
@@ -245,16 +253,99 @@ class Worker:
         stats=dict(version=VERSION,run_id=self.run_id,source_id=self.source_id,updated_ms=live['updated_ms'],last_close_ms=target,bootstrap_excluded=True,window=180,full_count=sum(x['full'] for x in self.latencies),partial_count=sum(not x['full'] for x in self.latencies),timeout_count=sum(x['mode'] in ('TIMEOUT','HISTORY_TIMEOUT') for x in self.latencies))
         for key in ('lag','compute','read'): stats[key+'_ms']=latency_stats([x[key] for x in self.latencies])
         self.client.set(f'{ADAPT_PREFIX}:latency:1m',json.dumps(stats))
+        self.client.set(f'{EARLY_PREFIX}:latency:1m',json.dumps(stats))
+
+    def _scan_group(self,tf,target,state,flight,group,markers=None):
+        post_bars=flight['bars']
+        t=time.monotonic()
+        pipe=self.client.pipeline(transaction=False)
+        for symbol in group: pipe.lrange(history_key(symbol,tf),0,-1)
+        results=pipe.execute(); flight['read_s']+=time.monotonic()-t; t=time.monotonic()
+        for symbol,raw in zip(group,results):
+            cache=self.parsed_cache.setdefault(symbol,{}) if self.cache_history and tf=='1m' and len(raw)<=400 else None
+            bars=closed_suffix(raw,symbol,tf,target,parsed_cache=cache,counters=flight['counters'])
+            if markers is not None and symbol in markers and (not bars or bars[-1]!=markers[symbol]): bars=[]
+            if bars and (self.lifecycle is not None or self.structures is not None): post_bars[symbol]=bars
+            else: post_bars.pop(symbol,None)
+            prices=[b['close'] for b in bars]; series,states=wilder_bundle(prices,include_states=self.exhaustion and self.registry is not None) if bars else ({},{})
+            row=summarize(symbol,tf,bars,series_by_period=series)
+            if row is not None: state['rows'][symbol]=row
+            else: state['rows'].pop(symbol,None); state['scans'].pop(symbol,None)
+            if self.exhaustion and bars:
+                try: state['scans'][symbol]=scan_bars(symbol,tf,bars,with_evidence=self.registry is not None,series_by_period=series,states_by_period=states if self.registry is not None else None)
+                except Exception:
+                    state['scans'].pop(symbol,None); LOG.exception('Exhaustion scan failed for %s %s',symbol,tf)
+        flight['compute_s']+=time.monotonic()-t
+
+    def _early_scan(self,state,target,clock,source_id):
+        """Read and publish ready symbols in microbatches; no global barrier.
+
+        Marker is only an observation of readiness; exact target history and
+        equality to the marker are checked before an early result is emitted.
+        All legacy aggregate/research work still uses the captured scan data.
+        """
+        flight=state.get('inflight')
+        if flight is None:
+            if state.get('published'):
+                state['rows'].clear(); state['scans'].clear()
+            flight=dict(pending=[],offset=0,bars={},read_s=0.,compute_s=0.,started=None,
+                        readiness_mode='WAITING',readiness=dict(probes=0,probe_ms=0.,ready_count=0,ready_lag_ms=None),
+                        counters={},done=set(),observed={},symbol_times={},first_scan_ms=None)
+            state['inflight']=flight
+        def now(): return int(time.time()*1000) if self.async_research else clock
+        deadline=target+self.settle*1000
+        r=flight['readiness']; remaining=[sym for sym in self.symbols if sym not in flight['done']]
+        self.progress('WAIT_CLOSE:1m'); t=time.monotonic()
+        values=self.client.mget([last_closed_key(sym,'1m') for sym in remaining]) if remaining else []
+        markers={sym:b for sym,raw in zip(remaining,values) if (b:=normalized_bar(raw,sym,'1m')) is not None and b['timestamp']+TF_MS['1m']==target}
+        observed=now(); r['probes']+=1; r['probe_ms']+=(time.monotonic()-t)*1000
+        for sym in markers: flight['observed'].setdefault(sym,observed)
+        r['ready_count']=len(flight['observed'])
+        if r['ready_count']==len(self.symbols) and r['ready_lag_ms'] is None: r['ready_lag_ms']=max(0,observed-target)
+        timed_out=observed>=deadline
+        group_symbols=remaining if timed_out else [sym for sym in remaining if sym in markers]
+        for i in range(0,len(group_symbols),16):
+            group=group_symbols[i:i+16]
+            if flight['started'] is None: flight['started']=time.monotonic(); flight['first_scan_ms']=now()
+            self.progress(f'EARLY_SCAN:1m:{len(flight["done"])}/{len(self.symbols)}')
+            self._scan_group('1m',target,state,flight,group,markers)
+            gate,latest=self.producer()
+            if gate!='RUNNING' or latest.get('service_id')!=source_id:
+                self.state.pop('1m',None); self.early_epoch=uuid.uuid4().hex; self.status(gate if gate!='RUNNING' else 'SOURCE_CHANGED',producer_phase=latest.get('phase')); return None
+            # A symbol snapshot (not an order or a durable event). Consumer must
+            # verify current health/run/source/close. TTL bounds stale exposure.
+            for sym in group:
+                row=state['rows'].get(sym); scan=state['scans'].get(sym)
+                if row is None or (self.exhaustion and scan is None): continue
+                published=now(); seen=flight['observed'].get(sym)
+                payload=dict(version=VERSION,run_id=self.run_id,source_id=source_id,early_epoch=self.early_epoch,tf='1m',symbol=sym,
+                             close_ms=target,updated_ms=published,lag_ms=published-target,
+                             bootstrap=self.latency_target is None,deadline_reached=timed_out,
+                             marker_observed_ms=seen,after_marker_ms=None if seen is None else max(0,published-seen),
+                             readiness_mode='MARKER' if sym in markers else 'HISTORY_TIMEOUT',
+                             row=row,eligible=scan['eligible'] if scan else [],events=scan['events'] if scan else [],
+                             new_events=[e for e in scan['events'] if e['confirmed_ms']==target] if scan else [])
+                self.client.set(symbol_key(sym),json.dumps(payload,allow_nan=False,separators=(',',':')),ex=120)
+                acked=now()
+                flight['done'].add(sym); flight['symbol_times'][sym]=(acked-target,None if seen is None or sym not in markers else max(0,acked-seen))
+        if len(flight['done'])<len(self.symbols) and not timed_out:
+            self.progress('WAIT_CLOSE:1m'); return None
+        if flight['started'] is None: flight['started']=time.monotonic(); flight['first_scan_ms']=now()
+        # On deadline keep only valid captured data; retries retain legacy semantics.
+        flight['readiness_mode']='ALL_MARKERS' if not timed_out and r['ready_count']==len(self.symbols) and len(flight['done'])==len(self.symbols) else ('HISTORY_TIMEOUT' if r['ready_count']==len(self.symbols) and len(flight['done'])<len(self.symbols) else 'TIMEOUT')
+        return flight
 
     def tick(self,now_ms):
         self.progress('CHECK_PRODUCER')
         phase,status=self.producer()
         if phase!='RUNNING':
+            if self.symbol_early and '1m' in self.state:
+                self.state.pop('1m',None); self.parsed_cache.clear(); self.early_epoch=uuid.uuid4().hex
             self.status(phase,producer_phase=status.get('phase')); return
         active=[t for t in TF_MS if t in [str(x).lower() for x in status.get('timeframes',[])]]
         source_id=status.get('service_id')
         if source_id!=self.source_id:
-            self.state.clear(); self.parsed_cache.clear(); self.readiness.clear(); self.latencies.clear(); self.latency_target=None; self.source_id=source_id
+            self.state.clear(); self.parsed_cache.clear(); self.readiness.clear(); self.latencies.clear(); self.latency_target=None; self.source_id=source_id; self.early_epoch=uuid.uuid4().hex
         self.audit_previous_run(active)
         self.status('RUNNING',active_tfs=active,expected_symbols=len(self.symbols),producer_symbols=status.get('symbols'),source_id=source_id,exhaustion_enabled=self.exhaustion,registry_enabled=self.exhaustion and self.registry is not None,post_enabled=self.lifecycle is not None,post_rsi_enabled=self.post_rsi is not None,post_rsi_backlog_enabled=self.post_rsi is not None and self.lifecycle is not None,structures_enabled=self.structures is not None)
         self.start_research()
@@ -275,7 +366,11 @@ class Worker:
                 state={'target':target,'rows':{},'attempt':0,'scans':{}}; self.state[tf]=state
             flight=state.get('inflight')
             adaptive=self.adaptive_close and tf=='1m'
-            if flight is None:
+            early=self.symbol_early and tf=='1m'
+            if early:
+                flight=self._early_scan(state,target,clock,source_id)
+                if flight is None: return
+            elif flight is None:
                 mode='FIXED'; readiness={}
                 if adaptive:
                     ready,mode,readiness=self.readiness_probe(tf,target,clock)
@@ -292,30 +387,18 @@ class Worker:
                     # Cooperative yield: preserve the exact-target work and resume after 1m.
                     self.progress(f'YIELD:{tf}:{start}/{len(pending)}'); return
                 self.progress(f'SCAN:{tf}:{start}/{len(pending)}')
-                group=pending[start:start+32]; t=time.monotonic()
-                pipe=self.client.pipeline(transaction=False)
-                for symbol in group: pipe.lrange(history_key(symbol,tf),0,-1)
-                results=pipe.execute(); flight['read_s']+=time.monotonic()-t; t=time.monotonic()
-                for symbol,raw in zip(group,results):
-                    cache=self.parsed_cache.setdefault(symbol,{}) if self.cache_history and tf=='1m' and len(raw)<=400 else None
-                    bars=closed_suffix(raw,symbol,tf,target,parsed_cache=cache,counters=flight['counters'])
-                    if (self.lifecycle is not None or self.structures is not None) and bars: post_bars[symbol]=bars
-                    prices=[b['close'] for b in bars]; series,states=wilder_bundle(prices,include_states=self.exhaustion and self.registry is not None) if bars else ({},{})
-                    row=summarize(symbol,tf,bars,series_by_period=series)
-                    if row is not None: state['rows'][symbol]=row
-                    else: state['rows'].pop(symbol,None); state['scans'].pop(symbol,None)
-                    if self.exhaustion and bars:
-                        try: state['scans'][symbol]=scan_bars(symbol,tf,bars,with_evidence=self.registry is not None,series_by_period=series,states_by_period=states if self.registry is not None else None)
-                        except Exception:
-                            state['scans'].pop(symbol,None); LOG.exception('Exhaustion scan failed for %s %s',symbol,tf)
-                flight['compute_s']+=time.monotonic()-t; flight['offset']=start+len(group)
+                group=pending[start:start+32]
+                self._scan_group(tf,target,state,flight,group)
+                flight['offset']=start+len(group)
             read_s=flight['read_s']; compute_s=flight['compute_s']
             # Reject a scan spanning a replay transition or producer restart.
             gate,latest=self.producer()
             if gate!='RUNNING' or latest.get('service_id')!=source_id:
-                self.state.pop(tf,None); self.status(gate if gate!='RUNNING' else 'SOURCE_CHANGED',producer_phase=latest.get('phase')); return
+                self.state.pop(tf,None)
+                if early: self.early_epoch=uuid.uuid4().hex
+                self.status(gate if gate!='RUNNING' else 'SOURCE_CHANGED',producer_phase=latest.get('phase')); return
             # Markers do not prove a valid history. No early partial publication.
-            if adaptive and len(state['rows'])<len(self.symbols):
+            if adaptive and not early and len(state['rows'])<len(self.symbols):
                 if (int(time.time()*1000) if self.async_research else clock)<target+self.settle*1000:
                     state['rows'].clear(); state['scans'].clear(); state.pop('inflight',None)
                     self.progress('WAIT_VALID_HISTORY:1m'); return
@@ -342,6 +425,14 @@ class Worker:
             live=dict(job_seq=seq,run_id=self.run_id,source_id=source_id,close_ms=target,updated_ms=ms,lag_ms=ms-target,duration_ms=round((time.monotonic()-started)*1000),redis_read_ms=round(read_s*1000),compute_ms=round(compute_s*1000),received=len(rows),expected=len(self.symbols),skipped_boundaries=skipped,skipped_boundaries_total=self.gap_counts[tf],candidates=len(exhaustion['events']) if exhaustion is not None else None)
             r=flight['readiness']; counters=flight['counters']
             live.update(worker_version=VERSION,readiness_mode=flight['readiness_mode'],marker_count=r.get('ready_count'),marker_ready_lag_ms=r.get('ready_lag_ms'),readiness_probes=r.get('probes',0),readiness_probe_ms=round(r.get('probe_ms',0)),pre_scan_ms=max(0,live['lag_ms']-live['duration_ms']),cache_hits=counters.get('cache_hits',0),cache_misses=counters.get('cache_misses',0),valid_rsi21=sum(row.get('rsi_21') is not None for row in rows))
+            if early:
+                times=list(flight['symbol_times'].values())
+                live.update(symbol_published=len(times),first_scan_lag_ms=flight['first_scan_ms']-target,
+                            first_symbol_lag_ms=min((x[0] for x in times),default=None),
+                            active_scan_ms=round((read_s+compute_s)*1000),
+                            symbol_lag_ms=latency_stats([x[0] for x in times]),
+                            symbol_after_marker_ms=latency_stats([x[1] for x in times if x[1] is not None]))
+            self.client.set(f'{EARLY_PREFIX}:live:{tf}',json.dumps(live))
             self.client.set(f'{PERF_PREFIX}:live:{tf}',json.dumps(live))
             self.client.set(f'{ADAPT_PREFIX}:live:{tf}',json.dumps(live))
             self.record_latency(tf,live)
@@ -426,6 +517,7 @@ def main():
     parser.add_argument('--research-queue-size',type=int,default=8)
     parser.add_argument('--settle-seconds',type=int,default=8,help='Fixed settle for other TFs; maximum marker wait for adaptive 1m')
     parser.add_argument('--fixed-close',action='store_true',help='Disable adaptive 1m readiness, retain fixed settle')
+    parser.add_argument('--batch-close',action='store_true',help='Disable early per-symbol publication; use V3.4.2 global readiness')
     parser.add_argument('--no-history-cache',action='store_true',help='Disable exact serialized 1m cache')
     parser.add_argument('--structures-max-mib',type=int,default=512)
     parser.add_argument('--registry-min-free-gib',type=float,default=2)
@@ -439,7 +531,7 @@ def main():
     client=redis.Redis(host=os.getenv('REDIS_HOST','127.0.0.1'),port=int(os.getenv('REDIS_PORT','6379')),db=int(os.getenv('REDIS_DB','0')),decode_responses=True,socket_timeout=10,socket_connect_timeout=5)
     archive=None if args.no_archive else Archive(args.archive,args.retention_days)
     registry=None if args.no_registry or args.no_exhaustion else Registry(registry_path(),int(args.registry_min_free_gib*GIB),int(args.registry_max_gib*GIB))
-    worker=Worker(client,load_symbols(args.symbols),archive,exhaustion=not args.no_exhaustion,registry=registry,lifecycle=None if args.no_post or registry is None else Lifecycle(registry),post_rsi=None if args.no_post or args.no_post_rsi or registry is None else PostRSI(registry),structures=None if args.no_structures else StructuralRegistry(min_free=int(args.registry_min_free_gib*GIB),max_bytes=args.structures_max_mib*1024**2),async_research=not(args.once or args.sync_research),queue_size=args.research_queue_size,settle=args.settle_seconds,adaptive_close=not args.fixed_close,cache_history=not args.no_history_cache)
+    worker=Worker(client,load_symbols(args.symbols),archive,exhaustion=not args.no_exhaustion,registry=registry,lifecycle=None if args.no_post or registry is None else Lifecycle(registry),post_rsi=None if args.no_post or args.no_post_rsi or registry is None else PostRSI(registry),structures=None if args.no_structures else StructuralRegistry(min_free=int(args.registry_min_free_gib*GIB),max_bytes=args.structures_max_mib*1024**2),async_research=not(args.once or args.sync_research),queue_size=args.research_queue_size,settle=args.settle_seconds,adaptive_close=not args.fixed_close,cache_history=not args.no_history_cache,symbol_early=not args.batch_close)
     # Independent supervisor renews the same lease even during slow research transactions.
     lock=client.lock(f'{PREFIX}:worker-lock',timeout=180,blocking_timeout=0,thread_local=False)
     if not lock.acquire(): raise SystemExit('RSI worker already running')
@@ -459,8 +551,12 @@ def main():
                 LOG.exception('RSI lease/health supervision failed; fail-stop to prevent concurrent writers')
                 os._exit(2)
     supervisor=threading.Thread(target=supervise,name='rsi-supervisor',daemon=True); supervisor.start()
+    shutdown=threading.Event()
+    # PM2 sends SIGINT; defer termination until current tick and research drain.
+    def request_shutdown(signum,frame): shutdown.set()
+    signal.signal(signal.SIGINT,request_shutdown); signal.signal(signal.SIGTERM,request_shutdown)
     try:
-        while True:
+        while not shutdown.is_set():
             try: worker.tick(int(time.time()*1000))
             except Exception:
                 LOG.exception('RSI worker tick failed')
@@ -468,8 +564,10 @@ def main():
                 try: worker.status('ERROR')
                 except Exception: pass
             if args.once: break
-            time.sleep((.2 if worker.fast_stage in ('WAIT_CLOSE:1m','WAIT_VALID_HISTORY:1m') else .5) if worker.async_research else 3)
+            shutdown.wait((.2 if worker.fast_stage in ('WAIT_CLOSE:1m','WAIT_VALID_HISTORY:1m') else .5) if worker.async_research else 3)
     finally:
+        try: worker.status('STOPPING')
+        except Exception: LOG.exception('Could not publish shutdown status')
         worker.stop.set()
         if worker.thread is not None:
             worker.thread.join(timeout=30)
