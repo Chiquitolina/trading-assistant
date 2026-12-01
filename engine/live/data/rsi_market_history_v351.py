@@ -141,8 +141,11 @@ class Client:
         url=f'{ARCHIVE}/{kind}/klines/{urllib.parse.quote(symbol,safe="")}/1m/{urllib.parse.quote(name,safe="")}'
         check=self.get(url+'.CHECKSUM',missing=True)
         if check is None: return None
-        digest=check.decode('ascii').split()[0].lower()
-        if not re.fullmatch(r'[0-9a-f]{64}',digest): raise ValueError('CHECKSUM inválido')
+        # The digest is ASCII; Binance may append a UTF-8 filename.
+        tokens=check.split(None,1)
+        if not tokens or not re.fullmatch(rb'[0-9a-fA-F]{64}',tokens[0]):
+            raise ValueError('CHECKSUM inválido')
+        digest=tokens[0].decode('ascii').lower()
         raw=self.get(url)
         if sha(raw)!=digest: raise ValueError(f'SHA256 remoto no coincide: {url}')
         return raw,dict(source='ARCHIVE_SHA256',url=url,sha256=digest)

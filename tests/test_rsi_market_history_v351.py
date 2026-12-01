@@ -56,6 +56,22 @@ class HistoryTests(unittest.TestCase):
             result=c.archive('币安人生USDT','daily','2026-10-01');self.assertEqual(result[0],raw);self.assertIn('%',get.call_args_list[0].args[0]);self.assertEqual(list(h.zip_rows(raw))[1][0],'0')
         with patch.object(c,'get',side_effect=[b'0'*64,raw]):
             with self.assertRaises(ValueError):c.archive('BTCUSDT','daily','2026-10-01')
+    def test_checksum_utf8_filename_and_strict_digest(self):
+        raw=zipdata([row(0)]);c=h.Client()
+        for name in ('币安人生USDT','测试USDT'):
+            check=(h.sha(raw).upper()+'  '+name+'-1m-2026-10.zip\n').encode('utf-8')
+            with patch.object(c,'get',side_effect=[check,raw]):
+                result=c.archive(name,'monthly','2026-10')
+                self.assertEqual(result[0],raw)
+                self.assertEqual(result[1]['sha256'],h.sha(raw))
+        for bad in (b'',b'   ',b'g'*64,b'0'*63,b'0'*65,b'\xff'*64):
+            with patch.object(c,'get',return_value=bad) as get:
+                with self.assertRaisesRegex(ValueError,'CHECKSUM inválido'):
+                    c.archive('BTCUSDT','monthly','2026-10')
+                self.assertEqual(get.call_count,1)
+        with patch.object(c,'get',side_effect=[('0'*64+'  币安人生USDT.zip').encode('utf-8'),raw]):
+            with self.assertRaisesRegex(ValueError,'SHA256 remoto no coincide'):
+                c.archive('币安人生USDT','monthly','2026-10')
     def test_daily_rest_and_gap_audit(self):
         p=self.plan();t=p['start_ms']+h.STEP;cl=MockClient({t});g,prov,absent=h.build_symbol(p,'BTCUSDT',cl)
         self.assertEqual(cl.calls,[(t,t+h.STEP)]);self.assertEqual(h.stats(p,g)['status'],'COMPLETE');self.assertEqual(len(prov),3)
