@@ -6340,6 +6340,7 @@ def render_pipeline_state(label: str, state: str):
         "DEGRADED": ("#ffab00", "DEGRADED"),
         "OFFLINE": ("#ff5252", "OFFLINE"),
         "DISABLED": ("#9e9e9e", "DISABLED"),
+        "PAUSED": ("#9e9e9e", "PAUSED"),
     }
     color, text = palette.get(
         state,
@@ -7825,8 +7826,6 @@ def load_reaction_lab_pm2_status():
 @st.fragment(run_every="5s")
 def render_live_system_status():
     status = load_status()
-    market_health = load_market_data_pipeline_health()
-
     engine_online = status["engine_online"]
     ws_online = status["ws_online"]
     balance = status["balance"]
@@ -7869,174 +7868,11 @@ def render_live_system_status():
         last_signal = get_last_signal(df_raw)
 
     with st.container(border=True):
-        # Todos los indicadores de conectividad se muestran juntos; no
-        # cambian las fuentes de health ni se agregan consultas externas.
-        st.markdown("#### 🔌 Conectividad")
-        primary_health = st.columns(4)
-
-        with primary_health[0]:
-            render_status_dot(
-                "ENGINE",
-                engine_online,
-            )
-
-        with primary_health[1]:
-            render_pipeline_state(
-                "MARKET DATA",
-                market_health.get("state", "OFFLINE"),
-            )
-
-        with primary_health[2]:
-            render_pipeline_state(
-                "Core Kline WS",
-                "ONLINE"
-                if market_health.get("core_ws_connected")
-                else (
-                    "RECOVERING"
-                    if market_health.get("running")
-                    else "OFFLINE"
-                ),
-            )
-
-        with primary_health[3]:
-            render_pipeline_state(
-                "Redis heartbeat",
-                "ONLINE"
-                if market_health.get("redis_heartbeat")
-                else "OFFLINE",
-            )
-
-        secondary_health = st.columns(3)
-
-        with secondary_health[0]:
-            render_pipeline_state(
-                "Strategy feed",
-                "ONLINE" if ws_online else (
-                    "RECOVERING"
-                    if market_health.get("redis_heartbeat")
-                    else "OFFLINE"
-                ),
-            )
-
-        with secondary_health[1]:
-            if market_health.get("micro_flow_mode") == "sharded_external":
-                expected = int(
-                    market_health.get("micro_flow_shards_expected", 0) or 0
-                )
-                online = int(
-                    market_health.get("micro_flow_shards_online", 0) or 0
-                )
-                recovering = int(
-                    market_health.get(
-                        "micro_flow_shards_recovering", 0
-                    ) or 0
-                )
-
-                if expected > 0 and online == expected:
-                    micro_ws_state = "ONLINE"
-                elif online > 0:
-                    micro_ws_state = "DEGRADED"
-                elif recovering > 0:
-                    micro_ws_state = "RECOVERING"
-                else:
-                    micro_ws_state = "OFFLINE"
-
-                micro_ws_label = (
-                    f"Micro Flow shards {online}/{expected}"
-                )
-            else:
-                if not market_health.get("micro_flow_enabled"):
-                    micro_ws_state = "DISABLED"
-                elif market_health.get("micro_flow_transport_gap_open"):
-                    micro_ws_state = "RECOVERING"
-                elif market_health.get("micro_flow_ws_connected"):
-                    micro_ws_state = "ONLINE"
-                else:
-                    micro_ws_state = "OFFLINE"
-                micro_ws_label = "Micro Flow WS"
-
-            render_pipeline_state(
-                micro_ws_label,
-                micro_ws_state,
-            )
-
-        with secondary_health[2]:
-            collector_state = (
-                "DEGRADED"
-                if market_health.get("micro_flow_collector_gap_open")
-                else (
-                    "ONLINE"
-                    if market_health.get("micro_flow_collector_online")
-                    else "OFFLINE"
-                )
-            )
-            render_pipeline_state(
-                "Micro Flow collector",
-                collector_state,
-            )
-
-        if market_health.get("micro_flow_mode") == "sharded_external":
-            expected = int(
-                market_health.get("micro_flow_shards_expected", 0) or 0
-            )
-            online = int(
-                market_health.get("micro_flow_shards_online", 0) or 0
-            )
-            open_shards = market_health.get(
-                "micro_flow_collector_open_shards", []
-            ) or []
-            shard_suffix = (
-                f" · open shards: {','.join(map(str, open_shards))}"
-                if open_shards
-                else ""
-            )
-            st.caption(
-                "Market Data phase: "
-                f"{market_health.get('phase', 'UNKNOWN')} · "
-                f"Micro Flow shards: {online}/{expected} · "
-                "transport gaps: "
-                f"{int(market_health.get('micro_flow_collector_transport_gaps', 0) or 0):,}"
-                f"{shard_suffix}"
-            )
-        else:
-            st.caption(
-                "Market Data phase: "
-                f"{market_health.get('phase', 'UNKNOWN')} · "
-                "Micro Flow transport gaps: "
-                f"{int(market_health.get('micro_flow_transport_gap_count', 0) or 0):,}"
-            )
-
-        if market_health.get("error"):
-            st.warning(
-                "Market Data health unavailable: "
-                f"{market_health['error']}"
-            )
-
-        # All Reaction Lab PM2 processes appear next to the other
-        # connectivity indicators, not next to position / last plan.
-        st.markdown("##### Reaction Lab · procesos PM2")
-        reaction_states, reaction_error = load_reaction_lab_pm2_status()
-        for group_start in range(0, len(REACTION_LAB_PM2_PROCESSES), 3):
-            reaction_cols = st.columns(3)
-            group = REACTION_LAB_PM2_PROCESSES[group_start:group_start + 3]
-            for col, (label, process_name) in zip(reaction_cols, group):
-                with col:
-                    render_pipeline_state(
-                        label,
-                        reaction_states.get(process_name, "UNKNOWN"),
-                    )
-
-        reaction_online = sum(
-            reaction_states.get(name) == "ONLINE"
-            for _, name in REACTION_LAB_PM2_PROCESSES
-        )
-        st.caption(
-            f"Reaction Lab PM2: {reaction_online}/"
-            f"{len(REACTION_LAB_PM2_PROCESSES)} online. "
-            "Este estado refleja PM2, no la frescura de los datos."
-        )
-        if reaction_error:
-            st.caption(reaction_error)
+        from dashboard.services.system_health_panel import render as render_system_health
+        health_client = redis.Redis(host=DASHBOARD_REDIS_HOST, port=DASHBOARD_REDIS_PORT,
+                                    db=DASHBOARD_REDIS_DB, decode_responses=True,
+                                    socket_timeout=3, socket_connect_timeout=3)
+        render_system_health(health_client, render_pipeline_state, engine_online, ws_online)
 
         st.divider()
         st.markdown("#### 📊 Estrategia y cuenta")
