@@ -37,38 +37,84 @@ def wilder(values, period):
     return out
 
 
-def closed_suffix(raw, symbol, tf, close_ms):
-    """Exact-target, contiguous valid suffix; never forward fill or use future bars."""
-    step = TF_MS[tf]
-    if close_ms % step:
-        raise ValueError('unaligned close boundary')
-    valid, conflicts = {}, set()
+def normalized_bar(item, symbol, tf):
+    """Validate one serialized closed candle, independent of target boundary."""
+    step=TF_MS[tf]
+    try:
+        c=json.loads(item) if isinstance(item,(str,bytes)) else item
+        if c.get('symbol')!=symbol or str(c.get('timeframe')).lower()!=tf or c.get('type')!='closed_candle': return None
+        ts=int(c['timestamp'])
+        if ts % step: return None
+        if 'close_timestamp' in c and int(c['close_timestamp']) not in (ts+step-1,ts+step): return None
+        o,h,l,p,v=(float(c[k]) for k in ('open','high','low','close','volume'))
+        if not all(math.isfinite(x) for x in (o,h,l,p,v)) or min(o,h,l,p)<=0 or v<0 or h<max(o,p) or l>min(o,p) or h<l: return None
+        q=c.get('quoteVolume',c.get('quote_volume'))
+        q=float(q) if q is not None else None
+        if q is not None and (not math.isfinite(q) or q<0): q=None
+        return dict(timestamp=ts,open=o,high=h,low=l,close=p,volume=v,quote_volume=q)
+    except (ValueError,TypeError,KeyError,AttributeError,OverflowError):
+        return None
+
+
+def closed_suffix(raw, symbol, tf, close_ms, *, parsed_cache=None, counters=None):
+    """Exact-target contiguous suffix. Optional cache is scoped to one symbol/TF.
+
+    Cache only identical immutable serialized records from the previous read;
+    never assume that Redis history is append-only. Every read checks conflicts,
+    gaps, target and corrections. No state is carried across different prices.
+    """
+    step=TF_MS[tf]
+    if close_ms % step: raise ValueError('unaligned close boundary')
+    valid,conflicts={},set()
+    fresh={} if parsed_cache is not None else None
+    hits=misses=0
     for item in raw:
-        try:
-            c = json.loads(item) if isinstance(item,(str,bytes)) else item
-            if c.get('symbol') != symbol or str(c.get('timeframe')).lower() != tf or c.get('type') != 'closed_candle':
-                continue
-            ts = int(c['timestamp'])
-            if ts % step or ts+step > close_ms:
-                continue
-            if 'close_timestamp' in c and int(c['close_timestamp']) not in (ts+step-1, ts+step):
-                continue
-            o,h,l,p,v = (float(c[k]) for k in ('open','high','low','close','volume'))
-            if not all(math.isfinite(x) for x in (o,h,l,p,v)) or min(o,h,l,p)<=0 or v<0 or h<max(o,p) or l>min(o,p) or h<l:
-                continue
-            q = c.get('quoteVolume',c.get('quote_volume'))
-            q = float(q) if q is not None else None
-            if q is not None and (not math.isfinite(q) or q<0): q = None
-            bar = dict(timestamp=ts,open=o,high=h,low=l,close=p,volume=v,quote_volume=q)
-            if ts in valid and valid[ts] != bar: conflicts.add(ts)
-            valid[ts]=bar
-        except (ValueError,TypeError,KeyError,AttributeError,OverflowError):
-            continue
-    result=[]
-    ts=close_ms-step
+        if fresh is not None and isinstance(item,(str,bytes)):
+            if item in parsed_cache:
+                bar=parsed_cache[item]; hits+=1
+            else:
+                bar=normalized_bar(item,symbol,tf); misses+=1
+            fresh[item]=bar
+        else:
+            bar=normalized_bar(item,symbol,tf); misses+=1
+        if bar is None: continue
+        ts=bar['timestamp']
+        if ts+step>close_ms: continue
+        if ts in valid and valid[ts]!=bar: conflicts.add(ts)
+        valid[ts]=bar
+    if parsed_cache is not None:
+        parsed_cache.clear(); parsed_cache.update(fresh)
+    if counters is not None:
+        counters['cache_hits']=counters.get('cache_hits',0)+hits
+        counters['cache_misses']=counters.get('cache_misses',0)+misses
+    result=[]; ts=close_ms-step
     while ts in valid and ts not in conflicts:
         result.append(valid[ts]); ts-=step
-    return result[::-1]
+    # Research lanes treat bars as read-only; copy cached dicts at the boundary
+    # to prevent any downstream mutation from poisoning future scans.
+    return [dict(b) for b in reversed(result)] if parsed_cache is not None else result[::-1]
+
+
+def wilder_bundle(values, periods=PERIODS, *, include_states=False):
+    """Share deltas and the exact V1 arithmetic; no rolling-seed approximation.
+
+    The first seed is recomputed for each actual suffix. Returning gain/loss
+    states avoids a second recurrence for registry seeds when evidence is used.
+    """
+    changes=[b-a for a,b in zip(values,values[1:])]
+    gains=[max(0,d) for d in changes]; losses=[max(0,-d) for d in changes]
+    series={}; states={}
+    for p in periods:
+        out=[None]*len(values); series[p]=out
+        trace=[None]*len(values) if include_states else None
+        if trace is not None: states[p]=trace
+        if len(values)<=p: continue
+        g=mean(gains[:p]); l=mean(losses[:p]); k=p-1
+        for i in range(p,len(values)):
+            if i>p: g=(g*k+gains[i-1])/p; l=(l*k+losses[i-1])/p
+            out[i]=50.0 if g==l==0 else (100.0 if l==0 else 100-100/(1+g/l))
+            if trace is not None: trace[i]=(g,l)
+    return series,states
 
 
 def summarize(symbol, tf, bars, *, series_by_period=None):
