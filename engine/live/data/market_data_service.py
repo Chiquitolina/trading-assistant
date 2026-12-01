@@ -79,6 +79,7 @@ from engine.live.data.market_sector_flow_analyzer import (
 
 
 from engine.live.ws.ws_client import WSClient
+from engine.live.data.market_data_process_guard import run_guarded_process
 
 from engine.live.research.micro_flow_second_aggregator import (
     MicroFlowSecondAggregator,
@@ -2266,6 +2267,8 @@ class MarketDataService:
 
     def _on_ws_message(self, message):
         """Canonical kline callback. Never handles aggTrade research traffic."""
+        if not self.running:
+            return None
         buffered = (
             self._buffer_closed_ws_message_if_needed(
                 message
@@ -2283,7 +2286,8 @@ class MarketDataService:
     def _on_micro_flow_ws_message(self, message):
         """Experimental aggTrade callback isolated from the candle WS."""
         if (
-            not self.enable_micro_flow
+            not self.running
+            or not self.enable_micro_flow
             or self.micro_flow_aggregator is None
         ):
             return None
@@ -3009,6 +3013,11 @@ class MarketDataService:
 
         self.ws.start()
 
+        # Bootstrap checks this result immediately. Do not launch a competing
+        # reconnect loop while the failed startup is being torn down.
+        if not self.ws.is_connected or not self.running:
+            return
+
         self.ws_thread = threading.Thread(
             target=self.ws.run,
             daemon=True,
@@ -3644,7 +3653,7 @@ def main():
 
 
 
-    service.run()
+    run_guarded_process(service)
 
 
 
