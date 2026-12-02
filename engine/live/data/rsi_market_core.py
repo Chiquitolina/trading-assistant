@@ -125,6 +125,7 @@ def summarize(symbol, tf, bars, *, series_by_period=None):
          'quote_volume':last['quote_volume']}
     for p in PERIODS:
         series=series_by_period[p] if series_by_period is not None else wilder(prices,p)
+        if p==6: rsi6=series
         row[f'rsi_{p}']=series[-1]
         row[f'delta_{p}']=series[-1]-series[-2] if len(series)>1 and series[-1] is not None and series[-2] is not None else None
     for label,ms in [('1h',3600000),('4h',14400000),('24h',86400000)]:
@@ -141,6 +142,9 @@ def summarize(symbol, tf, bars, *, series_by_period=None):
         atr=mean(tr[:14])
         for t in tr[14:]: atr=(13*atr+t)/14
     row['atr_pct']=100*atr/prices[-1] if atr is not None else None
+    if tf=='1m':
+        from engine.live.data.rsi_market_pump_watch_v1 import pump_windows
+        row['pump_watch_v1']=pump_windows(bars,rsi6)
     return row
 
 

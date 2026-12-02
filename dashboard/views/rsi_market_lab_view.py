@@ -81,6 +81,8 @@ def _render_live(host='127.0.0.1',port=6379,db=0):
     active=status.get('active_tfs',[])
     if not active: st.info('El productor no anuncia timeframes compatibles.'); return
     now=int(time.time()*1000); source=producer.get('service_id')
+    from dashboard.views.rsi_market_pump_watch_view import render_pump_watch
+    render_pump_watch(snaps,active,source,now,valid_snapshot,date)
     c1,c2,c3,c4=st.columns([1,1,1,1]); tf=c1.selectbox('Timeframe',list(TF_MS),index=1,key='rsi_market_tf'); period=c2.selectbox('RSI',PERIODS,index=2,key='rsi_market_period')
     # Different defaults for RSI6 without carrying incompatible widget state.
     lo=c3.number_input('Sobreventa',min_value=1,max_value=39,value=15 if period==6 else 30,key=f'rsi_market_lo_{period}')
