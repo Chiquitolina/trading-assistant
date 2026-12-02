@@ -6,7 +6,7 @@ from dataclasses import asdict
 from bisect import bisect_right
 import numpy as np
 from engine.live.data.rsi_market_history_v351 import load_symbol,FIELDS,SOURCE,STEP
-from engine.live.data.rsi_pump_divergence_v2 import Rules,TFS,TARGETS,aggregate,scan,excursions
+from engine.live.data.rsi_pump_divergence_v2 import Rules,TFS,LEGACY_TFS,HORIZONS,HIGHER_HORIZONS,HIGHER_WARMUP,TARGETS,aggregate,scan,excursions
 VERSION='PUMP_DIVERGENCE_V2'
 MODE='EXPLORATORY_SIGNAL_EXCURSIONS_NO_FILLS'
 TRADE_STAGES=('FORMATION','CONFIRM_1','CONFIRM_2','REJECTION')
@@ -35,7 +35,7 @@ def annotate(s,events,grid,plan):
         e['confluence_1m_5min']=bool(e['tf']>1 and j>=0 and ts-one[j]<=5*STEP)
     return events
 
-def run(dataset,out,rules=Rules(),symbols=None,tfs=TFS):
+def run(dataset,out,rules=Rules(),symbols=None,tfs=LEGACY_TFS):
     dataset,out=Path(dataset),Path(out);plan=json.loads((dataset/'plan.json').read_text());syms=sorted(symbols or plan['symbols'])
     if not syms or len(syms)!=len(set(syms)) or not set(syms)<=set(plan['symbols']) or plan['source']!=SOURCE or tuple(plan['fields'])!=FIELDS or plan['period']!=6 or (dataset/'.fetch.lock').exists(): raise ValueError('Invalid dataset/selection')
     if not tfs or len(set(tfs))!=len(tfs) or not set(tfs)<=set(TFS): raise ValueError('Invalid TFs')
@@ -52,7 +52,7 @@ def run(dataset,out,rules=Rules(),symbols=None,tfs=TFS):
             events.append(e);counts[(e['tf'],e['stage'])]+=1
             if e['stage'] not in TRADE_STAGES: continue
             for delay in (0,1):
-                for row in excursions(grid,plan['origin_ms'],e['close_ms'],plan['end_ms'],delay):
+                for row in excursions(grid,plan['origin_ms'],e['close_ms'],plan['end_ms'],delay,HORIZONS+(HIGHER_HORIZONS if e['tf']>15 else ())):
                     row.update(event_id=e['event_id'],symbol=s,tf=e['tf'],stage=e['stage'],signal_close_ms=e['close_ms']);outcomes.append(row)
                     groups[(e['tf'],e['stage'],delay,row['horizon_min'])].append(row)
         if num%25==0 or num==len(syms): print(f'PUMP_V2 {num}/{len(syms)} events={len(events)}',flush=True)
@@ -64,7 +64,7 @@ def run(dataset,out,rules=Rules(),symbols=None,tfs=TFS):
         for k in ('mfe_pct','mae_pct','return_pct'):row['median_'+k]=float(np.median([x[k] for x in valid])) if n else None
         for x in TARGETS:row[f'hit_{x:g}_pct']=100*sum(y['mfe_pct']>=x for y in valid)/n if n else None
         summary.append(row)
-    result=dict(version=VERSION,mode=MODE,rules=asdict(rules),tfs=list(tfs),symbols=syms,start_ms=plan['start_ms'],end_ms=plan['end_ms'],dataset_sha256=digest(plan,hashes),event_count=len(events),outcome_count=len(outcomes),counts=[dict(tf=tf,stage=stage,count=n) for (tf,stage),n in sorted(counts.items())])
+    result=dict(version=VERSION,mode=MODE,rules=asdict(rules),tfs=list(tfs),higher_tf_warmup_bars=HIGHER_WARMUP if any(x>15 for x in tfs) else None,higher_tf_base_minutes={str(x):max(1,60//x)*x for x in tfs if x>15},symbols=syms,start_ms=plan['start_ms'],end_ms=plan['end_ms'],dataset_sha256=digest(plan,hashes),event_count=len(events),outcome_count=len(outcomes),counts=[dict(tf=tf,stage=stage,count=n) for (tf,stage),n in sorted(counts.items())])
     out.mkdir(parents=True,exist_ok=False)
     write_csv(out/'signals.csv',events,['event_id','symbol','tf','stage','close_ms'])
     write_csv(out/'excursions.csv',outcomes,['event_id','delay_bars','horizon_min','status'])
@@ -72,5 +72,5 @@ def run(dataset,out,rules=Rules(),symbols=None,tfs=TFS):
     (out/'summary.json').write_text(json.dumps(result,indent=2,allow_nan=False),encoding='utf-8');return result
 
 def main():
-    p=argparse.ArgumentParser();p.add_argument('--dataset',required=True);p.add_argument('--output',required=True);p.add_argument('--symbols',nargs='+');p.add_argument('--tfs',nargs='+',type=int,default=list(TFS));p.add_argument('--extreme',type=float,default=85);p.add_argument('--pump',type=float,default=2);p.add_argument('--delta',type=float,default=3);a=p.parse_args();r=run(a.dataset,a.output,Rules(extreme=a.extreme,pump=a.pump,delta=a.delta),a.symbols,a.tfs);print(json.dumps({k:v for k,v in r.items() if k!='symbols'},indent=2))
+    p=argparse.ArgumentParser();p.add_argument('--dataset',required=True);p.add_argument('--output',required=True);p.add_argument('--symbols',nargs='+');p.add_argument('--tfs',nargs='+',type=int,default=list(LEGACY_TFS));p.add_argument('--extreme',type=float,default=85);p.add_argument('--pump',type=float,default=2);p.add_argument('--delta',type=float,default=3);a=p.parse_args();r=run(a.dataset,a.output,Rules(extreme=a.extreme,pump=a.pump,delta=a.delta),a.symbols,a.tfs);print(json.dumps({k:v for k,v in r.items() if k!='symbols'},indent=2))
 if __name__=='__main__':main()

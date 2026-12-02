@@ -3,7 +3,10 @@ from dataclasses import dataclass
 import numpy as np
 
 STEP=60_000
-TFS=(1,3,5,15)
+LEGACY_TFS=(1,3,5,15)
+TFS=LEGACY_TFS+(30,60,240,1440)
+HIGHER_HORIZONS=(120,240,480,1440)
+HIGHER_WARMUP=50
 HORIZONS=(1,2,3,5,10,15,30,60)
 TARGETS=(.1,.2,.3,.5,1.,2.,3.)
 
@@ -92,6 +95,8 @@ def scan(bars,ends,tf,rules=Rules()):
         # Only use evidence through i. Baseline 60 minutes, strictly before H1.
         for j in range(max(1,i-rules.max_gap),i-rules.min_gap+1)[::-1]:
             if not piv[j] or j in used or not ok[j-1:i+1].all(): continue
+            # Higher TFs require sufficient causal RSI warmup; legacy unchanged.
+            if tf>15 and (j<HIGHER_WARMUP or not ok[j-HIGHER_WARMUP:j].all()): continue
             if h[i]<=h[j]*(1+rules.extension/100) or r[j]-r[i]<rules.delta: continue
             if r[j]-np.min(r[j+1:i])<rules.dip: continue
             # A forming second RSI swing must be rising or flat at H2, not merely a falling RSI.
@@ -108,13 +113,13 @@ def scan(bars,ends,tf,rules=Rules()):
             used.add(j);emit(e,'FORMATION',i);active.append((e,False,False));break
     return events
 
-def excursions(grid,origin,close_ms,end_ms,delay=0):
+def excursions(grid,origin,close_ms,end_ms,delay=0,horizons=HORIZONS):
     """SHORT excursions from next 1m open (optimistic time), or skip one full bar.
     Strictly no signal candle, no invented fills, no TP/SL ordering inference."""
     i=(close_ms-origin)//STEP+delay;limit=(end_ms-origin)//STEP
     if close_ms%STEP or i<0: raise ValueError("Invalid entry timestamp")
     out=[]
-    for n in HORIZONS:
+    for n in horizons:
         part=grid[i:i+n];row=dict(delay_bars=delay,horizon_min=n,entry_open_ms=int(origin+i*STEP))
         if i+n>limit or len(part)!=n or not valid_ohlcv(part).all(): row['status']='CENSORED'
         else:
