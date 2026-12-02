@@ -145,6 +145,8 @@ def summarize(symbol, tf, bars, *, series_by_period=None):
     if tf=='1m':
         from engine.live.data.rsi_market_pump_watch_v1 import pump_windows
         row['pump_watch_v1']=pump_windows(bars,rsi6)
+        from engine.live.data.rsi_market_pump_watch_v11 import dump_windows
+        row['dump_watch_v11']=dump_windows(bars,rsi6)
     return row
 
 

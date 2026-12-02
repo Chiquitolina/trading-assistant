@@ -8,6 +8,7 @@ from plotly.subplots import make_subplots
 import streamlit as st
 import redis
 from engine.live.data.redis_market_data_protocol import history_key, HEARTBEAT_KEY, STATUS_KEY, REPLAY_CLOCK_KEY
+from engine.live.data.rsi_pump_p02_live_v1 import KEY as P02_KEY, fresh as p02_fresh
 from engine.live.data.rsi_market_core import PREFIX, PERIODS, TF_MS, snapshot_key, boundary, closed_suffix, wilder, metrics
 
 COLORS=['#16c784','#25bcb8','#899ab3','#f2a044','#f04465']
@@ -72,8 +73,8 @@ def _render_live(host='127.0.0.1',port=6379,db=0):
     st.caption('Binance Futures · Wilder RSI · Solo velas cerradas · Mercado transversal')
     client=redis.Redis(host=host,port=port,db=db,decode_responses=True,socket_timeout=5,socket_connect_timeout=3)
     try:
-        raw=client.mget([f'{PREFIX}:status',STATUS_KEY,HEARTBEAT_KEY,REPLAY_CLOCK_KEY]+[snapshot_key(t) for t in TF_MS])
-        status,producer=(json.loads(x) if x else {} for x in raw[:2]); snaps={tf:json.loads(x) if x else None for tf,x in zip(TF_MS,raw[4:])}
+        raw=client.mget([f'{PREFIX}:status',STATUS_KEY,HEARTBEAT_KEY,REPLAY_CLOCK_KEY]+[snapshot_key(t) for t in TF_MS]+[P02_KEY,'rsi-market:v343:health'])
+        status,producer=(json.loads(x) if x else {} for x in raw[:2]); snaps={tf:json.loads(x) if x else None for tf,x in zip(TF_MS,raw[4:4+len(TF_MS)])}
     except (redis.RedisError,ValueError) as e:
         st.error(f'Redis no disponible: {e}'); return
     if not status or status.get('phase')!='RUNNING' or not raw[2] or raw[3] or producer.get('phase')!='READY' or not producer.get('running'):
@@ -82,7 +83,16 @@ def _render_live(host='127.0.0.1',port=6379,db=0):
     if not active: st.info('El productor no anuncia timeframes compatibles.'); return
     now=int(time.time()*1000); source=producer.get('service_id')
     from dashboard.views.rsi_market_pump_watch_view import render_pump_watch
-    render_pump_watch(snaps,active,source,now,valid_snapshot,date)
+    p02=None
+    try:
+        candidate,health=(json.loads(x) if x else {} for x in raw[-2:])
+        if p02_fresh(candidate,health,producer,raw[2],raw[3],now): p02=candidate
+    except (ValueError,TypeError,KeyError): pass
+    watch_selected=render_pump_watch(snaps,active,source,now,valid_snapshot,date,p02)
+    if watch_selected:
+        st.session_state['rsi_market_tf']='1m'
+        st.session_state['rsi_market_period']=6
+        st.session_state['rsi_market_symbol']=watch_selected
     c1,c2,c3,c4=st.columns([1,1,1,1]); tf=c1.selectbox('Timeframe',list(TF_MS),index=1,key='rsi_market_tf'); period=c2.selectbox('RSI',PERIODS,index=2,key='rsi_market_period')
     # Different defaults for RSI6 without carrying incompatible widget state.
     lo=c3.number_input('Sobreventa',min_value=1,max_value=39,value=15 if period==6 else 30,key=f'rsi_market_lo_{period}')
@@ -147,7 +157,9 @@ def _render_live(host='127.0.0.1',port=6379,db=0):
                 if b is not None: st.progress(b/100)
     st.markdown('### Inspector')
     symbols=sorted(df.symbol.tolist()); opts=symbols
-    if selected and st.session_state.get('rsi_market_last_selection')!=selected:
+    if watch_selected and selected:
+        st.session_state['rsi_market_last_selection']=selected
+    if selected and not watch_selected and st.session_state.get('rsi_market_last_selection')!=selected:
         st.session_state['rsi_market_symbol']=selected; st.session_state['rsi_market_last_selection']=selected
     if st.session_state.get('rsi_market_symbol') not in opts: st.session_state['rsi_market_symbol']='BTCUSDT' if 'BTCUSDT' in opts else opts[0]
     symbol=st.selectbox('Activo',opts,key='rsi_market_symbol')
