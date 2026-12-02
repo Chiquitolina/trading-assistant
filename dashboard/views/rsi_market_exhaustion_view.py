@@ -28,6 +28,11 @@ def fresh(snap, tf, source, now):
 
 @st.fragment(run_every=5)
 def render_exhaustion(host='127.0.0.1',port=6379,db=0):
+    mode=st.radio('Detector en vivo',['Exhaustion G1 (original)','Pump Divergence P02 (experimental)'],horizontal=True,key='rsi_ex_live_detector')
+    if mode.startswith('Pump'):
+        from dashboard.views.rsi_pump_p02_live_view import render_p02
+        render_p02(host,port,db)
+        return
     st.markdown('## RSI Exhaustion Scanner · V3.5.2-G1')
     st.caption('Candidatos estructurales confirmados al cierre · No son entradas ni señales de rentabilidad validada.')
     c1,c2,c3,c4=st.columns(4)

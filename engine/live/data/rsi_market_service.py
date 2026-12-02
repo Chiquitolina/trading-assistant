@@ -69,7 +69,7 @@ def latency_stats(samples):
 
 
 class Worker:
-    def __init__(self,client,symbols,archive=None,settle=8,retry=20,exhaustion=False,registry=None,lifecycle=None,post_rsi=None,structures=None,*,async_research=False,queue_size=8,adaptive_close=False,cache_history=True,symbol_early=False):
+    def __init__(self,client,symbols,archive=None,settle=8,retry=20,exhaustion=False,registry=None,lifecycle=None,post_rsi=None,structures=None,*,async_research=False,queue_size=8,adaptive_close=False,cache_history=True,symbol_early=False,pump_p02=False):
         self.client=client; self.symbols=symbols; self.archive=archive
         self.exhaustion=exhaustion; self.registry=registry; self.lifecycle=lifecycle; self.post_rsi=post_rsi; self.structures=structures
         self.settle=settle; self.retry=retry; self.state={}; self.source_id=None
@@ -81,6 +81,7 @@ class Worker:
         self.backpressure_since=None; self.research_timings={}; self.research_stage_started=self.research_at
         self.adaptive_close=adaptive_close; self.cache_history=cache_history
         self.symbol_early=symbol_early and adaptive_close
+        self.pump_p02=pump_p02 and self.symbol_early
         self.early_epoch=uuid.uuid4().hex
         self.parsed_cache={}; self.readiness={}; self.latencies=deque(maxlen=180); self.latency_target=None
         self.last_live={}; self.gap_counts={}; self.research_source=None; self.recovery_checked=set()
@@ -275,6 +276,13 @@ class Worker:
                 try: state['scans'][symbol]=scan_bars(symbol,tf,bars,with_evidence=self.registry is not None,series_by_period=series,states_by_period=states if self.registry is not None else None)
                 except Exception:
                     state['scans'].pop(symbol,None); LOG.exception('Exhaustion scan failed for %s %s',symbol,tf)
+            if self.pump_p02 and tf=='1m':
+                try:
+                    from engine.live.data.rsi_pump_p02_live_v1 import scan_profile
+                    state.setdefault('pump_p02',{})[symbol]=scan_profile(symbol,bars,series.get(6,[]),target)
+                except Exception:
+                    state.setdefault('pump_p02',{})[symbol]=dict(status='ERROR',events=[])
+                    LOG.exception('Pump P02 scan failed for %s; legacy scanner unchanged',symbol)
         flight['compute_s']+=time.monotonic()-t
 
     def _early_scan(self,state,target,clock,source_id):
@@ -287,7 +295,7 @@ class Worker:
         flight=state.get('inflight')
         if flight is None:
             if state.get('published'):
-                state['rows'].clear(); state['scans'].clear()
+                state['rows'].clear(); state['scans'].clear(); state.pop('pump_p02',None)
             flight=dict(pending=[],offset=0,bars={},read_s=0.,compute_s=0.,started=None,
                         readiness_mode='WAITING',readiness=dict(probes=0,probe_ms=0.,ready_count=0,ready_lag_ms=None),
                         counters={},done=set(),observed={},symbol_times={},first_scan_ms=None)
@@ -325,6 +333,9 @@ class Worker:
                              readiness_mode='MARKER' if sym in markers else 'HISTORY_TIMEOUT',
                              row=row,eligible=scan['eligible'] if scan else [],events=scan['events'] if scan else [],
                              new_events=[e for e in scan['events'] if e['confirmed_ms']==target] if scan else [])
+                if self.pump_p02:
+                    result=state.get('pump_p02',{}).get(sym,dict(status='ERROR',events=[]))
+                    payload['pump_p02']=dict(status=result['status'],new_events=[e for e in result['events'] if e['close_ms']==target])
                 self.client.set(symbol_key(sym),json.dumps(payload,allow_nan=False,separators=(',',':')),ex=120)
                 acked=now()
                 flight['done'].add(sym); flight['symbol_times'][sym]=(acked-target,None if seen is None or sym not in markers else max(0,acked-seen))
@@ -435,7 +446,21 @@ class Worker:
             self.client.set(f'{EARLY_PREFIX}:live:{tf}',json.dumps(live))
             self.client.set(f'{PERF_PREFIX}:live:{tf}',json.dumps(live))
             self.client.set(f'{ADAPT_PREFIX}:live:{tf}',json.dumps(live))
+            pump_bootstrap=state.setdefault('pump_bootstrap',self.latency_target is None) if early and self.pump_p02 else False
             self.record_latency(tf,live)
+            if early and self.pump_p02:
+                try:
+                    from engine.live.data.rsi_pump_p02_live_v1 import KEY,PROFILE,FILTER
+                    results=state.get('pump_p02',{})
+                    eligible=sum(x['status']=='OK' for x in results.values())
+                    events=sorted((e for x in results.values() for e in x['events']),key=lambda e:(-e['close_ms'],e['symbol'],e['event_id']))
+                    counts={k:sum(x['status']==k for x in results.values()) for k in sorted({x['status'] for x in results.values()})}
+                    counts['NOT_SCANNED']=len(self.symbols)-len(results)
+                    pump=dict(profile=PROFILE,filters=FILTER,run_id=self.run_id,source_id=source_id,early_epoch=self.early_epoch,close_ms=target,updated_ms=int(time.time()*1000),expected=len(self.symbols),eligible=eligible,counts=counts,events=events,bootstrap=pump_bootstrap)
+                    self.client.set(KEY,json.dumps(pump,allow_nan=False,separators=(',',':')),ex=120)
+                    LOG.info('Pump P02 1m close=%s eligible=%s/%s new=%s recent=%s',target,eligible,len(self.symbols),sum(e['close_ms']==target for e in events),len(events))
+                except Exception:
+                    LOG.exception('Pump P02 aggregate publication failed; legacy scanner unchanged')
             if skipped: LOG.warning('RSI GAP %s previous=%s target=%s skipped=%s (not reconstructed)',tf,previous,target,skipped)
             LOG.info('LIVE %s close=%s coverage=%s/%s lag_ms=%s compute_ms=%s queue=%s',tf,target,len(rows),len(self.symbols),live['lag_ms'],live['compute_ms'],self.jobs.qsize())
             if needs_research:
@@ -518,6 +543,7 @@ def main():
     parser.add_argument('--settle-seconds',type=int,default=8,help='Fixed settle for other TFs; maximum marker wait for adaptive 1m')
     parser.add_argument('--fixed-close',action='store_true',help='Disable adaptive 1m readiness, retain fixed settle')
     parser.add_argument('--batch-close',action='store_true',help='Disable early per-symbol publication; use V3.4.2 global readiness')
+    parser.add_argument('--no-pump-p02',action='store_true',help='Disable experimental Pump P02 live profile')
     parser.add_argument('--no-history-cache',action='store_true',help='Disable exact serialized 1m cache')
     parser.add_argument('--structures-max-mib',type=int,default=512)
     parser.add_argument('--registry-min-free-gib',type=float,default=2)
@@ -531,7 +557,7 @@ def main():
     client=redis.Redis(host=os.getenv('REDIS_HOST','127.0.0.1'),port=int(os.getenv('REDIS_PORT','6379')),db=int(os.getenv('REDIS_DB','0')),decode_responses=True,socket_timeout=10,socket_connect_timeout=5)
     archive=None if args.no_archive else Archive(args.archive,args.retention_days)
     registry=None if args.no_registry or args.no_exhaustion else Registry(registry_path(),int(args.registry_min_free_gib*GIB),int(args.registry_max_gib*GIB))
-    worker=Worker(client,load_symbols(args.symbols),archive,exhaustion=not args.no_exhaustion,registry=registry,lifecycle=None if args.no_post or registry is None else Lifecycle(registry),post_rsi=None if args.no_post or args.no_post_rsi or registry is None else PostRSI(registry),structures=None if args.no_structures else StructuralRegistry(min_free=int(args.registry_min_free_gib*GIB),max_bytes=args.structures_max_mib*1024**2),async_research=not(args.once or args.sync_research),queue_size=args.research_queue_size,settle=args.settle_seconds,adaptive_close=not args.fixed_close,cache_history=not args.no_history_cache,symbol_early=not args.batch_close)
+    worker=Worker(client,load_symbols(args.symbols),archive,exhaustion=not args.no_exhaustion,registry=registry,lifecycle=None if args.no_post or registry is None else Lifecycle(registry),post_rsi=None if args.no_post or args.no_post_rsi or registry is None else PostRSI(registry),structures=None if args.no_structures else StructuralRegistry(min_free=int(args.registry_min_free_gib*GIB),max_bytes=args.structures_max_mib*1024**2),async_research=not(args.once or args.sync_research),queue_size=args.research_queue_size,settle=args.settle_seconds,adaptive_close=not args.fixed_close,cache_history=not args.no_history_cache,symbol_early=not args.batch_close,pump_p02=not(args.no_pump_p02 or args.no_exhaustion))
     # Independent supervisor renews the same lease even during slow research transactions.
     lock=client.lock(f'{PREFIX}:worker-lock',timeout=180,blocking_timeout=0,thread_local=False)
     if not lock.acquire(): raise SystemExit('RSI worker already running')
