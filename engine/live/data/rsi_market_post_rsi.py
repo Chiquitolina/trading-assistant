@@ -147,3 +147,20 @@ def read_followup(conn,event_id,post):
     row=conn.execute('SELECT * FROM post_rsi_followup WHERE event_id=?',(event_id,)).fetchone()
     if not row: return 'PENDING',[]
     values=unpack(row['payload'])['values']; return row['origin'],[dict(b,rsi=v) for b,v in zip(post,values)]
+
+
+def live_rsi_from_archive(conn,event,pre,post):
+    """Continue exact archived PRE into the actual live POST candles, read-only.
+    Never zip persisted RSI values onto a potentially corrected live price path.
+    """
+    stored=None
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='post_rsi_seed'").fetchone():
+        stored=conn.execute('SELECT origin,payload FROM post_rsi_seed WHERE event_id=?',(event['event_id'],)).fetchone()
+    if stored:
+        origin,seed=stored[0],unpack(stored[1])
+        if origin in ('ORIGINAL_SEED','RECONSTRUCTED_VERIFIED') and seed and valid_seed(seed,pre):
+            return origin,continue_rsi(event,pre,post,seed)
+    seed=infer_seed(pre,event['period'])
+    if seed and valid_seed(seed,pre):
+        return 'RECONSTRUCTED_VERIFIED',continue_rsi(event,pre,post,seed)
+    return 'UNAVAILABLE',[]

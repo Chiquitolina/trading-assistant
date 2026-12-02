@@ -98,10 +98,15 @@ def scan_bars(symbol,tf,bars,with_evidence=False,*,series_by_period=None,states_
         eligible.append(p)
         series=series_by_period[p] if series_by_period is not None else wilder(prices,p)
         found=detect_series(symbol,tf,p,bars,series)
+        if found:
+            from engine.live.data.rsi_market_registry import evidence_for
+            from engine.live.data.rsi_market_geometry_v352 import classify
+            for e in found:
+                pre=evidence_for(e,bars,series)
+                e['geometry_v352']=classify(e,pre)
+                if with_evidence: evidence[e['event_id']]=pre
         events.extend(found)
         if with_evidence and found:
-            from engine.live.data.rsi_market_registry import evidence_for
-            evidence.update({e['event_id']:evidence_for(e,bars,series) for e in found})
             from engine.live.data.rsi_market_post_rsi import wilder_states
             states=states_by_period[p] if states_by_period is not None else wilder_states(prices,p); step=TF_MS[tf]
             for e in found:

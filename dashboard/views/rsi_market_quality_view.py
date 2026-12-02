@@ -15,7 +15,17 @@ def render_quality(event,bars,low,high,post=(),key='rsi_quality',exact=True,post
     step=TF_MS[event['tf']]; earliest=min(min(a['rsi_close_ms'],a['price_close_ms']) for a in event['anchors'])
     max_pre=max(0,(earliest-bars[0]['timestamp']-step)//step)
     st.markdown('### Structural Quality · V3.3.1')
-    st.caption('PRE hasta confirmación · etiquetas relativas entre contactos seleccionados, no swings de precio independientes. Sin score ni cambio de detector.')
+    st.caption('PRE hasta confirmación · contactos originales V3; clasificación geométrica experimental G1, sin score de rentabilidad.')
+    from engine.live.data.rsi_market_geometry_v352 import classify, geometry_of, LABELS, VERSION
+    g=classify(event,bars) if exact else geometry_of(event)
+    st.markdown(f'**Geometría {VERSION}: {LABELS[g["family"]]}**')
+    st.caption(('PRE archivado / exacto' if exact else 'Clasificación publicada por scanner (si disponible)') + ' · ' + (', '.join(g['flags']) or 'Sin alertas geométricas de G1'))
+    with st.expander('Detalle G1: impulsos, anclajes y confirmación'):
+        st.caption('TR14: media de true ranges de 14 velas anteriores al primer anclaje. Umbrales exploratorios: extensión ≥0,5 TR, primer impulso ≥1 TR (10 velas PRE), retroceso de cierres ≥1 TR, recuperación RSI ≥8, prominencia ≥3, desfase ≤1. No usan POST.')
+        if g['summary']: st.dataframe(pd.DataFrame([g['summary']]).round(4),hide_index=True,width='stretch')
+        if g['segments']: st.dataframe(pd.DataFrame(g['segments']).round(4),hide_index=True,width='stretch')
+        if g['contacts']: st.dataframe(pd.DataFrame(g['contacts']).round(4),hide_index=True,width='stretch')
+        st.download_button('JSON geometría G1',json.dumps(dict(event_id=event['event_id'],**g),ensure_ascii=False,indent=2).encode(),'rsi_geometry_g1.json','application/json',key=f'{key}_geometry_g1')
     if not exact: st.warning('RSI de fondo recalculado desde el buffer actual: métricas PRE provisionales. Los anclajes publicados no se alteran.')
     a,b,c=st.columns(3)
     pre_count=a.slider('Velas antes del primer anclaje',0,max_pre,min(20,max_pre),key=f'{key}_pre_{max_pre}') if max_pre else 0
