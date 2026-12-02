@@ -25,7 +25,9 @@ def read_inputs(paths,horizons,delay):
     for path in map(Path,paths):
         s=json.loads((path/'summary.json').read_text(encoding='utf-8'))
         if s['version']!=VERSION or s['mode']!=MODE:raise ValueError(f'Incompatible run {path}')
-        key=(s['dataset_sha256'],s['start_ms'],s['end_ms'],s['rules'],sorted(s['symbols']))
+        direction=s.get('direction','SHORT')
+        if direction not in ('SHORT','LONG'):raise ValueError('Invalid direction')
+        key=(direction,s['dataset_sha256'],s['start_ms'],s['end_ms'],s['rules'],sorted(s['symbols']))
         if fingerprint is None:fingerprint=key
         if key!=fingerprint:raise ValueError('Runs must have identical dataset, symbols, interval and rules')
         if seen.intersection(s['tfs']):raise ValueError('Overlapping timeframes; use disjoint runs')
@@ -37,6 +39,7 @@ def read_inputs(paths,horizons,delay):
         if len(e)!=s['event_count'] or e.event_id.duplicated().any() or not set(e.tf)<=set(s['tfs']):raise ValueError('Invalid event count/identity')
         e=e[e.stage.isin(TRADE_STAGES)].copy()
         if not (e.close_ms.gt(s['start_ms'])&e.close_ms.le(s['end_ms'])&e.h1_ms.lt(e.close_ms)).all():raise ValueError('Invalid timestamps')
+        if direction=="LONG":e["h1_rsi"]=100-e["h1_rsi"]
         signals.append(e)
         if not s['outcome_count']:
             if len(e):raise ValueError('Missing outcomes')
@@ -134,6 +137,9 @@ def run(paths,output,profile_list,horizons=DEFAULT_HORIZONS,delay=1,target=.5,ad
     if delay not in (0,1):raise ValueError('Invalid delay')
     s,e,p=read_inputs(paths,horizons,delay);start,end=s[0]['start_ms'],s[0]['end_ms']
     f=build_matrix(e,p,start,end,profile_list,horizons,delay,target,adverse,min_dev,min_check)
+    direction=s[0].get("direction","SHORT")
+    if direction=="LONG" and len(f):
+        f["direction"]="LONG";f["rsi_max"]=100-f["rsi_min"]
     output.mkdir(parents=True,exist_ok=False)
     if len(f):
         f=f.sort_values(['tf','stage','horizon_min','dev_rank_eligible','dev_mfe_med'],ascending=[True,True,True,False,False]);
@@ -145,6 +151,7 @@ def run(paths,output,profile_list,horizons=DEFAULT_HORIZONS,delay=1,target=.5,ad
             f[f.dev_rank_eligible].sort_values([col,'dev_evaluable'],ascending=False).groupby(['tf','stage','horizon_min'],sort=False).head(10).to_csv(output/filename,index=False)
     if len(f):f[f.reference_p01].to_csv(output/'reference_p01.csv',index=False)
     manifest=dict(version='PUMP_MATRIX_V22',mode='EXPLORATORY_NO_FILLS',runs=[dict(name=x.name,summary_sha256=file_sha(x/'summary.json'),signals_sha256=file_sha(x/'signals.csv'),excursions_sha256=file_sha(x/'excursions.csv')) for x in paths],dataset_sha256=s[0]['dataset_sha256'],tfs=sorted({tf for x in s for tf in x['tfs']}),start_ms=start,end_ms=end,split_ms=start+((end-start)*2//3//STEP)*STEP,delay_bars=delay,horizons=list(horizons),target_pct=target,adverse_pct=adverse,min_dev=min_dev,min_check=min_check,profiles=len(profile_list),matrix_rows=len(f),rank='development median MFE descending; check not independent',dedup='first eligible stage per symbol/tf/H1 within profile; before outcomes')
+    if direction=='LONG':manifest.update(direction='LONG',rsi_semantics='rsi_min is mirrored 100-RSI; use rsi_max for actual L1 maximum')
     (output/'summary.json').write_text(json.dumps(manifest,indent=2),encoding='utf-8');print(json.dumps(manifest,indent=2));return manifest
 
 def main():
