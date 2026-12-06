@@ -4,9 +4,15 @@ import threading
 
 
 class DataBuffer:
-    def __init__(self, timeframes, symbols=None, maxlen=400):
+    def __init__(self, timeframes, symbols=None, maxlen=400, *, event_timeframes=None):
         self.timeframes = set(timeframes)
         self.symbols = set(symbols or [])
+        # Default preserves existing local/replay/legacy semantics. In the
+        # acknowledged 1m live pipeline only 1m emits events and indexed closes.
+        self.event_timeframes = (None if event_timeframes is None else set(event_timeframes))
+        if self.event_timeframes is not None and not self.event_timeframes <= self.timeframes:
+            raise ValueError("event_timeframes must be a subset of timeframes")
+        self._acknowledged_through = None
 
         self.closed_events = set()
         self.closed_events_lock = threading.Lock()
@@ -103,9 +109,6 @@ class DataBuffer:
             "closed_at": datetime.utcfromtimestamp(close_time / 1000),
         }
         
-        self.closed_candles_by_boundary[symbol][tf][
-            close_time
-        ] = candle
 
         if (
             self.buffers[symbol][tf]
@@ -117,10 +120,7 @@ class DataBuffer:
 
         self.last_close_time[symbol][tf] = open_time
         self.last_ws_close_time[symbol][tf] = close_time
-        with self.closed_events_lock:
-            self.closed_events.add(
-                (symbol, tf, close_time)
-            )
+        self._register_close(symbol, tf, close_time, candle)
 
         #print(
         #    f"\033[94m[DATA LAYER]\033[0m "
@@ -191,22 +191,51 @@ class DataBuffer:
         # No tocamos last_close_time.
         # No tocamos last_ws_close_time.
         # No retrocedemos _last_price/_last_timestamp.
-        self.closed_candles_by_boundary[
-            symbol
-        ][tf][close_time] = (
-            boundary_candle
-        )
-
-        with self.closed_events_lock:
-            self.closed_events.add(
-                (
-                    symbol,
-                    tf,
-                    close_time,
-                )
-            )
+        self._register_close(symbol, tf, close_time, boundary_candle)
 
         return True
+
+    def _register_close(self, symbol, tf, close_time, candle):
+        if self.event_timeframes is not None and tf not in self.event_timeframes:
+            return
+        with self.closed_events_lock:
+            if self._acknowledged_through is not None and close_time <= self._acknowledged_through:
+                # Acknowledged boundary must not be queued again.
+                return
+            self.closed_candles_by_boundary[symbol][tf][close_time] = candle
+            self.closed_events.add((symbol, tf, close_time))
+
+    def acknowledge_closed_through(self, close_time):
+        """Release only after all subscribed events through a boundary were processed.
+
+        Never prune a pending event or a newer candle. Rolling candle deques are
+        unchanged. Caller must guarantee complete, ordered provider release.
+        """
+        if self.event_timeframes is None:
+            raise RuntimeError("acknowledgement requires explicit event subscription")
+        close_time = int(close_time)
+        with self.closed_events_lock:
+            if self._acknowledged_through is not None and close_time <= self._acknowledged_through:
+                return 0
+            if any(ts <= close_time for _, _, ts in self.closed_events):
+                raise RuntimeError("cannot acknowledge unconsumed close events")
+            removed = 0
+            for by_tf in self.closed_candles_by_boundary.values():
+                for indexed in by_tf.values():
+                    stale = [ts for ts in indexed if ts <= close_time]
+                    for ts in stale:
+                        del indexed[ts]
+                    removed += len(stale)
+            self._acknowledged_through = close_time
+            return removed
+
+    def close_memory_stats(self):
+        with self.closed_events_lock:
+            return {
+                "queued_events": len(self.closed_events),
+                "indexed_closes": sum(len(indexed) for by_tf in self.closed_candles_by_boundary.values() for indexed in by_tf.values()),
+                "acknowledged_through": self._acknowledged_through,
+            }
 
     # ==========================================
     # EVENT CONSUMER
@@ -284,11 +313,8 @@ class DataBuffer:
     ):
         symbol = self._normalize_symbol(symbol)
 
-        return (
-            self.closed_candles_by_boundary[
-                symbol
-            ][tf].get(int(close_time))
-        )
+        with self.closed_events_lock:
+            return self.closed_candles_by_boundary[symbol][tf].get(int(close_time))
 
     def get_candles(
         self,
@@ -368,16 +394,11 @@ class DataBuffer:
             "closed_at": datetime.utcfromtimestamp(close_time / 1000),
         }
         
-        self.closed_candles_by_boundary[symbol][tf][
-            close_time
-        ] = formatted   
+   
 
         self.buffers[symbol][tf].append(formatted)
         self.last_close_time[symbol][tf] = close_time
-        with self.closed_events_lock:
-            self.closed_events.add(
-                (symbol, tf, close_time)
-            )
+        self._register_close(symbol, tf, close_time, formatted)
 
         print(
             f"\033[95m[REPLAY DATA]\033[0m "

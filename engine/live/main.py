@@ -3,101 +3,10 @@ import os
 import time
 import argparse
 from collections import defaultdict
-
-from engine.live.journal.compression_watch_journal import CompressionWatchJournal
-
-from engine.live.journal.compression_fidelity_journal import (
-    CompressionFidelityJournal,
-)
-
-from engine.live.research.confirmed_swing_sweep_replay_strategy import (
-    ConfirmedSwingSweepReplayStrategy,
-)
-
-from engine.live.research.volume_exhaustion_collector import (
-    VolumeExhaustionCollector,
-)
-
-from engine.live.research.volume_exhaustion_outcome_tracker import (
-    VolumeExhaustionOutcomeTracker,
-)
-
-from engine.live.research.volume_exhaustion_replay_strategy import (
-    VolumeExhaustionReplayStrategy,
-)
-
-from engine.replay.fidelity.history_fingerprint import (
-    write_history_fingerprint,
-)
-
+from engine.live.runtime_profile import add_runtime_arguments, resolve_profile, core_config
 import json
+
 from pathlib import Path
-
-from engine.live.data.local_market_data_provider import (
-    LocalMarketDataProvider,
-)
-
-from engine.live.data.redis_market_data_provider import (
-    RedisMarketDataProvider,
-)
-
-from engine.live.data.redis_market_data_protocol import (
-    REPLAY_BOUNDARY_READY_KEY,
-    replay_engine_processed_key,
-)
-
-from signals.utils.logger import BotLogger
-
-from services.market_context.btc_correlation_analyzer import (
-    BTCCorrelationAnalyzer,
-)
-
-from signals.snapshots.signal_compression_snapshot_builder import SignalCompressionSnapshotBuilder
-from engine.live.snapshots.compression_snapshot_manager import CompressionSnapshotManager
-
-from engine.live.strategy.modes.compression_strategy import CompressionStrategy
-from engine.live.execution.strategies.compression_execution_strategy import CompressionExecutionStrategy
-
-from engine.live.position.position_manager import PositionManager
-from engine.live.data.data_buffer import DataBuffer
-from engine.live.journal.signal_journal import SignalJournal
-
-from signals.signals_engine import SignalEngine
-
-from engine.live.selection.candidate_scorer import (
-    NoOpCandidateScorer,
-)
-
-from engine.live.selection.plan_selection_manager import (
-    PlanSelectionManager,
-)
-
-from engine.live.strategy.entry_engine import EntryEngine
-from engine.live.strategy.router import StrategyRouter
-
-from engine.live.execution.execution_engine import ExecutionEngine
-from engine.live.execution.strategies.default_execution_strategy import (
-    DefaultExecutionStrategy
-)
-from engine.live.execution.strategies.direction_execution_strategy import DirectionExecutionStrategy
-
-from engine.live.trade.trade_manager import TradeManager
-
-from exchange.binance_exchange import BinanceExchange
-
-from exchange.simulated_futures_exchange import (
-    SimulatedFuturesExchange,
-)
-
-from ui.banners import print_live_banner
-
-from engine.live.status_writer import StatusWriter
-
-from enums.actions import Action
-
-from engine.live.status_helper import update_status
-
-from services.market_context.btc_velocity_context import BTCVelocityContextService
 
 from config.timeframes import (
     MODE_CONFIG,
@@ -105,6 +14,7 @@ from config.timeframes import (
 )
 
 from config.strategies.v1 import SYMBOLS
+
 
 load_dotenv()
 
@@ -118,26 +28,15 @@ def chunk_list(items, size):
 
 parser = argparse.ArgumentParser()
 
-parser.add_argument(
-    "--strategy",
-    type=str,
-    default="default",
-    choices=[
-        "default",
-        "direction",
-        "aggressive",
-        "compression"
-    ],
-)
+add_runtime_arguments(parser)
 
 args = parser.parse_args()
 
 STRATEGY_MODE = args.strategy
 
-mode_config = MODE_CONFIG[STRATEGY_MODE]
+mode_config = core_config() if STRATEGY_MODE == "core" else MODE_CONFIG[STRATEGY_MODE]
 
 DEBUG_LOGS = False
-logger = BotLogger(debug=DEBUG_LOGS)
 
 TIMEFRAMES = mode_config["timeframes"]
 TRIGGER_TF = mode_config["trigger_tf"]
@@ -269,6 +168,125 @@ if MARKET_CLOCK_MODE not in (
         "'real' or 'replay'"
     )
 
+try:
+    runtime = resolve_profile(args, MARKET_DATA_PROVIDER, MARKET_CLOCK_MODE, TRIGGER_TF)
+except ValueError as exc:
+    parser.error(str(exc))
+if runtime.core and any(os.getenv(name, "0").strip() == "1" for name in ("VE_REPLAY_ENABLED", "SWEEP_REPLAY_ENABLED")):
+    parser.error("CORE V1 does not run replay strategies")
+if args.plan:
+    print(json.dumps({**runtime.as_dict(), "provider": MARKET_DATA_PROVIDER,
+                      "clock": MARKET_CLOCK_MODE, "timeframes": TIMEFRAMES,
+                      "trigger_tf": TRIGGER_TF, "symbols": len(set(SYMBOLS)),
+                      "consumer": BRANCH_LABEL, "exchange_testnet": True,
+                      "position_management": "existing compression-compatible policy" if runtime.core else STRATEGY_MODE}, indent=2))
+    raise SystemExit(0)
+
+from engine.live.execution.strategies.core_execution_strategy import CoreExecutionStrategy
+
+from engine.live.journal.compression_watch_journal import CompressionWatchJournal
+
+from engine.live.journal.compression_fidelity_journal import (
+    CompressionFidelityJournal,
+)
+
+from engine.live.research.confirmed_swing_sweep_replay_strategy import (
+    ConfirmedSwingSweepReplayStrategy,
+)
+
+from engine.live.research.volume_exhaustion_collector import (
+    VolumeExhaustionCollector,
+)
+
+from engine.live.research.volume_exhaustion_outcome_tracker import (
+    VolumeExhaustionOutcomeTracker,
+)
+
+from engine.live.research.volume_exhaustion_replay_strategy import (
+    VolumeExhaustionReplayStrategy,
+)
+
+from engine.replay.fidelity.history_fingerprint import (
+    write_history_fingerprint,
+)
+
+from engine.live.data.local_market_data_provider import (
+    LocalMarketDataProvider,
+)
+
+from engine.live.data.redis_market_data_provider import (
+    RedisMarketDataProvider,
+)
+
+from engine.live.data.redis_market_data_protocol import (
+    REPLAY_BOUNDARY_READY_KEY,
+    replay_engine_processed_key,
+)
+
+from signals.utils.logger import BotLogger
+
+from services.market_context.btc_correlation_analyzer import (
+    BTCCorrelationAnalyzer,
+)
+
+from signals.snapshots.signal_compression_snapshot_builder import SignalCompressionSnapshotBuilder
+
+from engine.live.snapshots.compression_snapshot_manager import CompressionSnapshotManager
+
+from engine.live.strategy.modes.compression_strategy import CompressionStrategy
+
+from engine.live.execution.strategies.compression_execution_strategy import CompressionExecutionStrategy
+
+from engine.live.position.position_manager import PositionManager
+
+from engine.live.data.data_buffer import DataBuffer
+
+from engine.live.journal.signal_journal import SignalJournal
+
+from signals.signals_engine import SignalEngine
+
+from engine.live.selection.candidate_scorer import (
+    NoOpCandidateScorer,
+)
+
+from engine.live.selection.plan_selection_manager import (
+    PlanSelectionManager,
+)
+
+from engine.live.strategy.entry_engine import EntryEngine
+
+from engine.live.strategy.router import StrategyRouter
+
+from engine.live.execution.execution_engine import ExecutionEngine
+
+from engine.live.execution.strategies.default_execution_strategy import (
+    DefaultExecutionStrategy
+)
+
+from engine.live.execution.strategies.direction_execution_strategy import DirectionExecutionStrategy
+
+from engine.live.trade.trade_manager import TradeManager
+
+from exchange.binance_exchange import BinanceExchange
+
+from exchange.simulated_futures_exchange import (
+    SimulatedFuturesExchange,
+)
+
+from ui.banners import print_live_banner
+
+from engine.live.status_writer import StatusWriter
+
+from enums.actions import Action
+
+from engine.live.status_helper import update_status
+
+from services.market_context.btc_velocity_context import BTCVelocityContextService
+
+from engine.live.core_position_context import process_core_boundary_symbol
+
+logger = BotLogger(debug=DEBUG_LOGS)
+
 # =========================================================
 # CONFIG
 # =========================================================
@@ -305,7 +323,8 @@ MAX_SELECTED_PLANS_PER_WINDOW = len(SYMBOLS)
 
 buffer = DataBuffer(
     TIMEFRAMES,
-    symbols=SYMBOLS
+    symbols=SYMBOLS,
+    event_timeframes={"1m"} if runtime.bounded_live_buffer else None,
 )
 
 if MARKET_DATA_PROVIDER == "redis":
@@ -348,7 +367,7 @@ volume_exhaustion_collector = (
             "VOLUME_EXHAUSTION_EVENTS_PATH",
             "volume_exhaustion_events.csv",
         ),
-    )
+    ) if runtime.volume_exhaustion else None
 )
 
 volume_exhaustion_outcome_tracker = (
@@ -358,12 +377,12 @@ volume_exhaustion_outcome_tracker = (
             "VOLUME_EXHAUSTION_OUTCOMES_PATH",
             "volume_exhaustion_outcomes.csv",
         ),
-    )
+    ) if runtime.volume_exhaustion else None
 )
 
 signal_journal = SignalJournal(
     "live_signals_multi_asset.csv"
-)
+) if runtime.legacy_entries else None
 
 print_live_banner()
 
@@ -733,36 +752,39 @@ else:
 signals = SignalEngine(
     buffer,
     config=mode_config,
-    mode="direction" if STRATEGY_MODE == "compression" else STRATEGY_MODE
+    mode="direction" if STRATEGY_MODE in ("compression", "core") else STRATEGY_MODE
 )
 
-entry_engine = EntryEngine(
-    buffer,
-    debug=True,
-    config=mode_config,
-    symbol=SYMBOL,
-)
+if runtime.legacy_entries:
+    entry_engine = EntryEngine(
+        buffer,
+        debug=True,
+        config=mode_config,
+        symbol=SYMBOL,
+    )
 
-candidate_scorer = NoOpCandidateScorer()
+    candidate_scorer = NoOpCandidateScorer()
 
-plan_selection_manager = PlanSelectionManager(
-    scorer=candidate_scorer,
-    max_selected_per_window=MAX_SELECTED_PLANS_PER_WINDOW,
-    minimum_score=None,
-)
+    plan_selection_manager = PlanSelectionManager(
+        scorer=candidate_scorer,
+        max_selected_per_window=MAX_SELECTED_PLANS_PER_WINDOW,
+        minimum_score=None,
+    )
 
-trade_manager = TradeManager(
-    buffer,
-    debug=True
-)
+    trade_manager = TradeManager(
+        buffer,
+        debug=True
+    )
 
-btc_correlation_analyzer = BTCCorrelationAnalyzer(
-    buffer=buffer,
-    btc_symbol="BTCUSDT",
-)
+    btc_correlation_analyzer = BTCCorrelationAnalyzer(
+        buffer=buffer,
+        btc_symbol="BTCUSDT",
+    )
 position_manager = PositionManager(exchange)
 
-if STRATEGY_MODE == "compression":
+if runtime.core:
+    execution_strategy = CoreExecutionStrategy()
+elif STRATEGY_MODE == "compression":
     execution_strategy = CompressionExecutionStrategy()
 elif STRATEGY_MODE == "direction":
     execution_strategy = DirectionExecutionStrategy()
@@ -785,37 +807,40 @@ status_writer = StatusWriter()
 
 status_data = status_writer._read_current()
 
-last_signal_direction = status_data.get("signal_direction")
+last_signal_direction = None if runtime.core else status_data.get("signal_direction")
 
-strategy_router = StrategyRouter(
-    mode="direction" if STRATEGY_MODE == "compression" else STRATEGY_MODE,
-    entry_rules=mode_config.get(
-        "entry_rules",
-        "standard"
+if runtime.legacy_entries:
+    strategy_router = StrategyRouter(
+        mode="direction" if STRATEGY_MODE == "compression" else STRATEGY_MODE,
+        entry_rules=mode_config.get(
+            "entry_rules",
+            "standard"
+        )
     )
-)
 
-btc_context_service = BTCVelocityContextService()
+    btc_context_service = BTCVelocityContextService()
 
-compression_snapshot_builder = SignalCompressionSnapshotBuilder(
-    buffer,
-    trigger_tf=TRIGGER_TF,
-)
-compression_snapshot_manager = CompressionSnapshotManager()
+if runtime.compression_snapshots:
+    compression_snapshot_builder = SignalCompressionSnapshotBuilder(
+        buffer,
+        trigger_tf=TRIGGER_TF,
+    )
+    compression_snapshot_manager = CompressionSnapshotManager()
 
-compression_watch_journal = CompressionWatchJournal()
-compression_fidelity_journal = CompressionFidelityJournal()
+if runtime.legacy_entries:
+    compression_watch_journal = CompressionWatchJournal()
+    compression_fidelity_journal = CompressionFidelityJournal()
 
-compression_strategy = CompressionStrategy(
-    buffer=buffer,
-    journal=compression_watch_journal,
-    fidelity_journal=compression_fidelity_journal,
-    market_flow_provider=market_data,
-    max_watch_candles=8,
-    max_pullback_candles=5,
-    pullback_max_pct=1.2,
-    pullback_min_hold_high=True,
-)
+    compression_strategy = CompressionStrategy(
+        buffer=buffer,
+        journal=compression_watch_journal,
+        fidelity_journal=compression_fidelity_journal,
+        market_flow_provider=market_data,
+        max_watch_candles=8,
+        max_pullback_candles=5,
+        pullback_max_pct=1.2,
+        pullback_min_hold_high=True,
+    )
 
 # =========================================================
 # STATUS DEFAULT
@@ -849,7 +874,12 @@ status_writer.write({
     
     "last_executed_strategy": None,
     "last_router_action": None,
-    "last_router_reason": None,
+    "last_router_reason": "core_entries_disabled" if runtime.core else None,
+    "runtime_features": runtime.as_dict(),
+    **({"last_plan_status": "DISABLED", "last_plan_reason": "core_entries_disabled",
+        "last_plan_side": None, "last_plan_entry": None, "last_plan_tp": None,
+        "last_plan_sl": None, "last_plan_atr": None, "last_plan_atr_pct": None}
+       if runtime.core else {}),
 })
 
 # =========================================================
@@ -999,6 +1029,26 @@ def write_heartbeat():
         symbol_status = SYMBOL
 
     current_status = status_writer._read_current()
+    diagnostics = {}
+    if runtime.bounded_live_buffer:
+        diagnostics = buffer.close_memory_stats()
+        try:
+            with open("/proc/self/status", encoding="utf-8") as proc_status:
+                for line in proc_status:
+                    if line.startswith(("VmRSS:", "VmHWM:")):
+                        key, value = line.split(":", 1)
+                        diagnostics[key + "_KiB"] = int(value.split()[0])
+        except (OSError, ValueError, IndexError):
+            pass
+        diagnostics.update({
+            "pending_trigger_boundaries": len(pending_trigger_batches),
+            "pending_context_boundaries": len(pending_context_batches),
+            "provider_pending_boundaries": len(market_data._live_boundary_batches),
+            "provider_last_released": market_data._live_boundary_last_released,
+        })
+        if volume_exhaustion_outcome_tracker is not None:
+            diagnostics["volume_active_events"] = len(volume_exhaustion_outcome_tracker.active_events)
+        print("[ENGINE MEMORY] " + json.dumps(diagnostics, sort_keys=True))
 
     status_writer.write({
         "engine_online": True,
@@ -1022,6 +1072,8 @@ def write_heartbeat():
 
         "strategy_mode": STRATEGY_MODE,
         "trigger_tf": TRIGGER_TF,
+        "runtime_features": runtime.as_dict(),
+        "memory_diagnostics": diagnostics,
         
         "last_executed_strategy": current_status.get("last_executed_strategy"),
         "last_router_action": current_status.get("last_router_action"),
@@ -1100,7 +1152,7 @@ try:
                 context_event
             )
 
-        if MARKET_CLOCK_MODE == "replay":
+        if MARKET_CLOCK_MODE == "replay" or runtime.bounded_live_buffer:
             context_events.sort(
                 key=lambda item: (
                     item[1],
@@ -1139,99 +1191,100 @@ try:
                 )
             )
 
-            if context_candle is not None:
+            if runtime.volume_exhaustion:
+                if context_candle is not None:
 
-                completed_outcomes = (
-                    volume_exhaustion_outcome_tracker
-                    .on_candle(
+                    completed_outcomes = (
+                        volume_exhaustion_outcome_tracker
+                        .on_candle(
+                            symbol=context_symbol,
+                            close_time=context_close_time,
+                            candle=context_candle,
+                        )
+                    )
+
+                    for outcome in completed_outcomes:
+                        print(
+                            "[VOLUME EXHAUSTION OUTCOME] "
+                            f"symbol={outcome['symbol']} "
+                            f"side={outcome['potential_side']} "
+                            f"r5={outcome['return_5m_pct']:.3f}% "
+                            f"mfe5={outcome['mfe_5m_pct']:.3f}% "
+                            f"mae5={outcome['mae_5m_pct']:.3f}% "
+                            f"r30={outcome['return_30m_pct']:.3f}% "
+                            f"mfe30={outcome['mfe_30m_pct']:.3f}% "
+                            f"mae30={outcome['mae_30m_pct']:.3f}%"
+                        )
+
+                    if (
+                        volume_exhaustion_replay_strategy
+                        is not None
+                    ):
+                        (
+                            volume_exhaustion_replay_strategy
+                            .on_candle(
+                                symbol=context_symbol,
+                                close_time=context_close_time,
+                                candle=context_candle,
+                            )
+                        )
+                    
+                    if (
+                        context_candle is not None
+                        and confirmed_swing_sweep_replay_strategy
+                        is not None
+                    ):
+                        (
+                            confirmed_swing_sweep_replay_strategy
+                            .on_candle(
+                                symbol=context_symbol,
+                                close_time=context_close_time,
+                                candle=context_candle,
+                            )
+                        )
+
+                    
+                # ==========================================
+                # DETECT NEW EVENT
+                # ==========================================
+
+                event = (
+                    volume_exhaustion_collector.evaluate(
                         symbol=context_symbol,
                         close_time=context_close_time,
-                        candle=context_candle,
                     )
                 )
 
-                for outcome in completed_outcomes:
-                    print(
-                        "[VOLUME EXHAUSTION OUTCOME] "
-                        f"symbol={outcome['symbol']} "
-                        f"side={outcome['potential_side']} "
-                        f"r5={outcome['return_5m_pct']:.3f}% "
-                        f"mfe5={outcome['mfe_5m_pct']:.3f}% "
-                        f"mae5={outcome['mae_5m_pct']:.3f}% "
-                        f"r30={outcome['return_30m_pct']:.3f}% "
-                        f"mfe30={outcome['mfe_30m_pct']:.3f}% "
-                        f"mae30={outcome['mae_30m_pct']:.3f}%"
+                if event:
+
+                    registered = (
+                        volume_exhaustion_outcome_tracker
+                        .register(event)
                     )
-
-                if (
-                    volume_exhaustion_replay_strategy
-                    is not None
-                ):
-                    (
-                        volume_exhaustion_replay_strategy
-                        .on_candle(
-                            symbol=context_symbol,
-                            close_time=context_close_time,
-                            candle=context_candle,
-                        )
-                    )
-                    
-                if (
-                    context_candle is not None
-                    and confirmed_swing_sweep_replay_strategy
-                    is not None
-                ):
-                    (
-                        confirmed_swing_sweep_replay_strategy
-                        .on_candle(
-                            symbol=context_symbol,
-                            close_time=context_close_time,
-                            candle=context_candle,
-                        )
-                    )
-
-                    
-            # ==========================================
-            # DETECT NEW EVENT
-            # ==========================================
-
-            event = (
-                volume_exhaustion_collector.evaluate(
-                    symbol=context_symbol,
-                    close_time=context_close_time,
-                )
-            )
-
-            if event:
-
-                registered = (
-                    volume_exhaustion_outcome_tracker
-                    .register(event)
-                )
                 
-                if (
-                    volume_exhaustion_replay_strategy
-                    is not None
-                ):
-                    (
+                    if (
                         volume_exhaustion_replay_strategy
-                        .on_event(event)
-                    )
+                        is not None
+                    ):
+                        (
+                            volume_exhaustion_replay_strategy
+                            .on_event(event)
+                        )
 
-                print(
-                    "[VOLUME EXHAUSTION CANDIDATE] "
-                    f"symbol={event['symbol']} "
-                    f"dir={event['candle_direction']} "
-                    f"vol={event['relative_volume']:.2f}x "
-                    f"vol3m={event['volume_3m_ratio']:.2f}x "
-                    f"hv5={event['high_volume_candles_5m']} "
-                    f"move3m={event['move_3m_pct']:.3f}% "
-                    f"move5m={event['move_5m_pct']:.3f}% "
-                    f"rsi={event['rsi_1m']:.1f} "
-                    f"closeLoc={event['close_location']:.2f} "
-                    f"eff3m={event['efficiency_3m']:.4f} "
-                    f"tracking={registered}"
-                )
+                    print(
+                        "[VOLUME EXHAUSTION CANDIDATE] "
+                        f"symbol={event['symbol']} "
+                        f"dir={event['candle_direction']} "
+                        f"vol={event['relative_volume']:.2f}x "
+                        f"vol3m={event['volume_3m_ratio']:.2f}x "
+                        f"hv5={event['high_volume_candles_5m']} "
+                        f"move3m={event['move_3m_pct']:.3f}% "
+                        f"move5m={event['move_5m_pct']:.3f}% "
+                        f"rsi={event['rsi_1m']:.1f} "
+                        f"closeLoc={event['close_location']:.2f} "
+                        f"eff3m={event['efficiency_3m']:.4f} "
+                        f"tracking={registered}"
+                    )
             
         replay_context_symbols = []
 
@@ -1623,13 +1676,25 @@ try:
                 # COMPRESSION SNAPSHOT LIVE
                 # =================================================
 
-                compression_snapshot = compression_snapshot_builder.build(
-                    symbol,
-                    as_of_ts=trigger_batch_boundary_ts,
-                )
+                if runtime.core:
+                    process_core_boundary_symbol(
+                        symbol=symbol, close_price=close_price,
+                        boundary=trigger_batch_boundary_ts,
+                        execution=execution, signals=signals,
+                        snapshot_builder=compression_snapshot_builder if runtime.compression_snapshots else None,
+                        snapshot_manager=compression_snapshot_manager if runtime.compression_snapshots else None,
+                    )
+                    max_delay_seen = max(max_delay_seen, time.time() - closed_candle_ts / 1000)
+                    continue
 
-                if compression_snapshot:
-                    compression_snapshot_manager.save(compression_snapshot)
+                if runtime.compression_snapshots:
+                    compression_snapshot = compression_snapshot_builder.build(
+                        symbol,
+                        as_of_ts=trigger_batch_boundary_ts,
+                    )
+
+                    if compression_snapshot:
+                        compression_snapshot_manager.save(compression_snapshot)
 
                 if not closed_candle_ts:
                     continue
@@ -1943,125 +2008,132 @@ try:
             # RESOLVE SELECTION WINDOWS
             # =========================================================
 
-            pending_window_ids = (
-                plan_selection_manager.pending_window_ids()
-            )
-
-            for window_id in sorted(pending_window_ids):
-
-                selected_candidates, rejected_candidates = (
-                    plan_selection_manager.resolve_window(window_id)
+            if runtime.legacy_entries:
+                pending_window_ids = (
+                    plan_selection_manager.pending_window_ids()
                 )
 
-                for candidate in selected_candidates:
+                for window_id in sorted(pending_window_ids):
 
-                    plan = candidate.plan
-                    trade_action = candidate.trade_action
-                    symbol = candidate.symbol
-
-                    # =================================================
-                    # FINAL EXECUTION LOCK
-                    # =================================================
-
-                    (
-                        entry_window_fresh,
-                        latest_live_boundary,
-                        entry_window_age_ms,
-                    ) = _is_live_entry_window_fresh(
-                        window_id
+                    selected_candidates, rejected_candidates = (
+                        plan_selection_manager.resolve_window(window_id)
                     )
 
-                    if not entry_window_fresh:
-                        candidate.reject(
-                            "stale_live_entry_boundary"
+                    for candidate in selected_candidates:
+
+                        plan = candidate.plan
+                        trade_action = candidate.trade_action
+                        symbol = candidate.symbol
+
+                        # =================================================
+                        # FINAL EXECUTION LOCK
+                        # =================================================
+
+                        (
+                            entry_window_fresh,
+                            latest_live_boundary,
+                            entry_window_age_ms,
+                        ) = _is_live_entry_window_fresh(
+                            window_id
                         )
 
-                        print(
-                            "[SELECTION BLOCKED] "
-                            f"symbol={symbol} "
-                            "reason=stale_live_entry_boundary "
-                            f"window={window_id} "
-                            f"latest={latest_live_boundary} "
-                            f"age_ms={entry_window_age_ms}"
-                        )
+                        if not entry_window_fresh:
+                            candidate.reject(
+                                "stale_live_entry_boundary"
+                            )
 
-                        continue
+                            print(
+                                "[SELECTION BLOCKED] "
+                                f"symbol={symbol} "
+                                "reason=stale_live_entry_boundary "
+                                f"window={window_id} "
+                                f"latest={latest_live_boundary} "
+                                f"age_ms={entry_window_age_ms}"
+                            )
 
-                    if opening_position:
-                        candidate.reject("opening_position_lock")
+                            continue
 
-                        print(
-                            f"[SELECTION BLOCKED] "
-                            f"symbol={symbol} "
-                            f"reason=opening_position_lock"
-                        )
+                        if opening_position:
+                            candidate.reject("opening_position_lock")
 
-                        continue
+                            print(
+                                f"[SELECTION BLOCKED] "
+                                f"symbol={symbol} "
+                                f"reason=opening_position_lock"
+                            )
 
-                    if not execution.can_open_position(symbol):
-                        candidate.reject("cannot_open_position")
+                            continue
 
-                        print(
-                            f"[SELECTION BLOCKED] "
-                            f"symbol={symbol} "
-                            f"reason=cannot_open_position"
-                        )
-                        continue
+                        if not execution.can_open_position(symbol):
+                            candidate.reject("cannot_open_position")
 
-                    # =================================================
-                    # EXECUTION OF SELECTED CANDIDATE
-                    # =================================================
+                            print(
+                                f"[SELECTION BLOCKED] "
+                                f"symbol={symbol} "
+                                f"reason=cannot_open_position"
+                            )
+                            continue
 
-                    try:
-                        opening_position = True
+                        # =================================================
+                        # EXECUTION OF SELECTED CANDIDATE
+                        # =================================================
 
-                        exec_started = time.perf_counter()
+                        try:
+                            opening_position = True
 
-                        executed = execution_strategy.on_signal(
-                            execution_engine=execution,
-                            trade_action=trade_action,
-                            plan=plan,
-                        )
+                            exec_started = time.perf_counter()
 
-                        if (
-                            STRATEGY_MODE == "compression"
-                            and executed
-                        ):
-                            compression_entries_opened_in_batch += 1
+                            executed = execution_strategy.on_signal(
+                                execution_engine=execution,
+                                trade_action=trade_action,
+                                plan=plan,
+                            )
 
-                        exec_elapsed = (
-                            time.perf_counter() - exec_started
-                        )
+                            if (
+                                STRATEGY_MODE == "compression"
+                                and executed
+                            ):
+                                compression_entries_opened_in_batch += 1
 
-                        print(
-                            f"\033[91m[EXECUTION TIME]\033[0m "
-                            f"symbol={symbol} "
-                            f"rank={candidate.rank} "
-                            f"score={candidate.score:.4f} "
-                            f"elapsed={exec_elapsed:.2f}s"
-                        )
+                            exec_elapsed = (
+                                time.perf_counter() - exec_started
+                            )
 
-                        update_status(
-                            status_writer,
-                            last_executed_strategy=(
-                                execution_strategy.__class__.__name__
-                            ),
-                        )
+                            print(
+                                f"\033[91m[EXECUTION TIME]\033[0m "
+                                f"symbol={symbol} "
+                                f"rank={candidate.rank} "
+                                f"score={candidate.score:.4f} "
+                                f"elapsed={exec_elapsed:.2f}s"
+                            )
 
-                        logger.debug(
-                            f"[LIVE MAIN] "
-                            f"execution result: {executed}"
-                        )
+                            update_status(
+                                status_writer,
+                                last_executed_strategy=(
+                                    execution_strategy.__class__.__name__
+                                ),
+                            )
 
-                    except Exception as e:
-                        print(
-                            f"[LIVE MAIN] "
-                            f"❌ execution error but loop continues: {e}"
-                        )
+                            logger.debug(
+                                f"[LIVE MAIN] "
+                                f"execution result: {executed}"
+                            )
 
-                    finally:
-                        opening_position = False
+                        except Exception as e:
+                            print(
+                                f"[LIVE MAIN] "
+                                f"❌ execution error but loop continues: {e}"
+                            )
+
+                        finally:
+                            opening_position = False
                     
+            if runtime.bounded_live_buffer:
+                # The live provider has already released the whole boundary;
+                # all 1m context and trigger consumers above have completed it.
+                released = buffer.acknowledge_closed_through(trigger_batch_boundary_ts)
+                print(f"[ENGINE BUFFER ACK] boundary={trigger_batch_boundary_ts} released={released}")
+
             batch_elapsed = time.perf_counter() - batch_started
 
             if STRATEGY_MODE == "compression":
@@ -2096,6 +2168,9 @@ try:
                 f"max_delay={max_delay_seen:.2f}s"
             )
             
+        if runtime.core and not context_events and not symbols_to_process:
+            time.sleep(0.01)
+
         # =================================================
         # REPLAY BOUNDARY ACK
         # =================================================
