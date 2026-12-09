@@ -36,9 +36,15 @@ def main():
     if not (root/'summary.json').exists() or (root/'RUNNING').exists():st.warning('La corrida V1.6 debe estar completa para abrir el catálogo.');return
     m=json.loads((root/'summary.json').read_text());plan=json.loads((root/'plan.json').read_text())
     if m.get('version')!=core.VERSION or m.get('phase')!='COMPLETE' or sha(root/'plan.json')!=m['plan_sha256']:st.error('Manifiesto inválido');return
+    mode=st.radio('Vista',['Análisis automático','Casos buenos / malos','Matriz de confluencias','Cobertura'],horizontal=True)
+    if mode=='Análisis automático':
+        from dashboard.views.quant_features_confluence_auto_v161 import render
+        matrix_file='confluence_matrix.csv'
+        render(read_checked(str(root/matrix_file),m['file_hashes'][matrix_file]))
+        return
     par=st.selectbox('Corrida original',m['parents'],format_func=lambda x:x['name']);run=Path(par['path']);sp=run/'summary.json'
     if sha(sp)!=par['summary_sha256']:st.error('Padre alterado');return
-    s=json.loads(sp.read_text());mode=st.radio('Vista',['Casos buenos / malos','Matriz de confluencias','Cobertura'],horizontal=True)
+    s=json.loads(sp.read_text())
     c=st.columns(4);tf=c[0].selectbox('TF',s['tfs'],format_func=lambda x:'1h' if x==60 else f'{x}m');side=c[1].selectbox('Dirección',['LONG','SHORT']);h=c[2].selectbox('Horizonte POST (min)',s['horizons']);profile=c[3].selectbox('Cohorte',list(PROFILES_ALL)+(['RAW (pares solapados)'] if mode=='Casos buenos / malos' else []))
     if mode=='Cobertura':
         z=read_checked(str(root/'coverage.csv'),m['file_hashes']['coverage.csv']);st.dataframe(z[z.run.eq(run.name)&z.tf.eq(tf)],use_container_width=True);return
