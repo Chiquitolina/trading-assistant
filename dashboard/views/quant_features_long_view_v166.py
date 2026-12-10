@@ -3,28 +3,27 @@ import pandas as pd
 import streamlit as st
 from dashboard.views.quant_features_cases_v162 import selected_position
 from dashboard.views.quant_features_tp_sl_v163_view import replay_paths
-from engine.live.data.quant_features_geometry_audit_v12 import sha
+from engine.live.data.quant_features_geometry_audit_v12 import sha, read_event
 from engine.live.data.quant_features_tp_sl_v163 import execute, ID
 from engine.live.data.quant_features_execution_v164 import Executions, entry_orders, ORDERS
 
-KEY = ['symbol','pair_id','entry_ms','close_ms']
-ATTR = ['rsi_h1','rsi_h2','delta_rsi','flow_status']
+from dashboard.views.quant_features_long_catalog_v166 import KEY, ATTR, OUTPUT, read_candidates
 
 
 @st.cache_data(max_entries=2,show_spinner='Buscando las señales de la estrategia…')
-def load_candidates(root, entries):
+def load_candidates(root, entries, run, tfs):
     parts = []
-    cols = [*KEY,*ATTR,'direction','tf','cohort_M1>=10','p_exhaustion_24']
-    for rel,digest in entries:
+    for sym,rel,digest,event_digest in entries:
         path = Path(root)/rel
         if sha(path)!=digest:
             raise ValueError('Archivo alterado: '+rel)
-        z = pd.read_csv(path,usecols=cols)
-        keep = (z.tf.eq(3) & z.direction.eq('LONG') & z['cohort_M1>=10'].eq(True)
-                & z.p_exhaustion_24.eq(1) & z.rsi_h1.gt(10) & z.rsi_h1.le(15)
-                & z.delta_rsi.between(3,10))
-        parts.append(z.loc[keep,KEY+ATTR+['direction']])
-    return pd.concat(parts,ignore_index=True)
+        def original_events():
+            parent_info = {'file_hashes':{f'events/{sym}.csv.gz':event_digest},'tfs':tfs}
+            return read_event(Path(run),parent_info,sym)
+        result = read_candidates(path,original_events)
+        if len(result):
+            parts.append(result)
+    return pd.concat(parts,ignore_index=True) if parts else pd.DataFrame(columns=OUTPUT)
 
 
 def strategy_view(root,m,parent,run):
@@ -32,7 +31,13 @@ def strategy_view(root,m,parent,run):
     st.caption('M1 ≥ 10 ATR · agotamiento de 24 velas · primer RSI6 >10 y ≤15 · diferencia RSI de 3 a 10. '
                'TP +4 %, SL −2 %, máximo 30 minutos, un cupo y desempate fijo 42. Costes de 5 bps por lado.')
     rels=[f'cases/{run.name}/{sym}.csv.gz' for sym in m['symbols']]
-    cases=load_candidates(str(root),tuple((r,m['file_hashes'][r]) for r in rels))
+    entries=tuple((sym,rel,m['file_hashes'][rel],parent['file_hashes'][f'events/{sym}.csv.gz'])
+                  for sym,rel in zip(m['symbols'],rels))
+    try:
+        cases=load_candidates(str(root),entries,str(run),tuple(parent['tfs']))
+    except (OSError, ValueError, KeyError) as exc:
+        st.error(f'No se pudo reconciliar el catálogo LONG: {exc}')
+        return
     if cases.empty:
         st.info('Sin señales para la estrategia en esta corrida.')
         return None
