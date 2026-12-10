@@ -51,7 +51,9 @@ def first_touches(window, direction, levels):
     return t, s, t_open, s_open, np.where(s_open, op_s, stop)
 
 
-def prepare(candidates, horizon, levels, load_grid, period_end):
+def prepare(candidates, horizon, levels, load_grid, period_end, close_at=()):
+    if any(h < 1 or h > horizon for h in close_at):
+        raise ValueError("Cierre intermedio fuera de la ventana")
     if horizon < 1 or candidates.duplicated(['symbol','pair_id','close_ms']).any():
         raise ValueError('Horizonte inválido o señales duplicadas')
     kept, rejected = [], []
@@ -71,6 +73,7 @@ def prepare(candidates, horizon, levels, load_grid, period_end):
                 if i < 0 or len(w) != horizon or not valid[i:i+horizon].all():
                     reason = 'Ventana 1m incompleta'
                 else:
+                    record.update({f'close_{h}':w[h-1,3] for h in close_at})
                     kept.append(dict(**record, entry_price=w[0, 0], horizon_close=w[-1, 3]))
                     for store, values in zip(metrics, first_touches(w, row.direction, levels)):
                         store.append(values)
@@ -78,7 +81,7 @@ def prepare(candidates, horizon, levels, load_grid, period_end):
             rejected.append(dict(**record, motivo=reason))
     dtypes = [np.int32, np.int32, bool, bool, float]
     arrays = [np.asarray(v, dtype=t).reshape(-1,len(levels)) for v,t in zip(metrics,dtypes)]
-    return Paths(pd.DataFrame(kept, columns=ID+['entry_price','horizon_close']),
+    return Paths(pd.DataFrame(kept, columns=ID+['entry_price','horizon_close']+[f'close_{h}' for h in close_at]),
                  pd.DataFrame(rejected, columns=ID+['motivo']), levels, horizon, *arrays)
 
 

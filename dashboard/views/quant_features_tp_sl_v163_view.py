@@ -12,7 +12,7 @@ from engine.live.data.rsi_pump_divergence_v2 import valid_ohlcv
 
 
 @st.cache_data(max_entries=2, show_spinner='Leyendo las velas de 1m de las señales seleccionadas…')
-def replay_paths(dataset, source_hashes, cases, h, step, period_end):
+def replay_paths(dataset, source_hashes, cases, h, step, period_end, close_at=()):
     folder = Path(dataset)
     plan = json.loads((folder/'plan.json').read_text())
     def load(symbol):
@@ -20,7 +20,7 @@ def replay_paths(dataset, source_hashes, cases, h, step, period_end):
         if meta['sha256'] != source_hashes[symbol]:
             raise ValueError(f'El histórico actual de {symbol} difiere de la corrida.')
         return grid, plan['origin_ms'], valid_ohlcv(grid)
-    return prepare(cases, h, levels_for(step), load, period_end)
+    return prepare(cases, h, levels_for(step), load, period_end, close_at)
 
 
 def render_backtest(cases, manifest, parent, rank, key):
@@ -76,6 +76,10 @@ def render_backtest(cases, manifest, parent, rank, key):
     st.caption(f'Cuenta secuencial: {int(taken.sum())} operaciones de {len(trades)} señales, '
                '100 % del capital por operación, sin apalancamiento, una posición total. '
                'Desempate por símbolo y par. El capital se libera tras cerrar la vela de salida.')
+    from dashboard.views.quant_features_pre_v165_view import render_pre
+    render_pre(trades, cases, 'bt_pre_'+key, dict(patron_base=rank.pattern, cohorte=rank.profile,
+               marco_min=int(rank.tf), exit_min=h, tp_pct=levels[i], sl_pct=-levels[j], posiciones=1,
+               desempate='Símbolo A-Z', comision_bps=fee, deslizamiento_bps=slip))
     show = trades.copy()
     for field in ('entry_ms','exit_bar_open_ms'):
         show[field] = pd.to_datetime(show[field],unit='ms',utc=True)

@@ -22,6 +22,8 @@ def read_checked(path,digest):
 @st.cache_data(max_entries=2,show_spinner='Cargando catálogo compacto de todos los activos...')
 def read_catalog(root,entries,h):
     cols=['symbol','pair_id','tf','direction','close_ms','entry_ms','flow_status',*['cohort_'+x for x in PROFILES_ALL],*core.PATTERNS,'height_atr','pullback_impulse_pct','speed_ratio','h2_delta_pct','h2_poc_rel','i2_aligned_delta_pct','cvd_h2_minus_h1',*[f'{k}{a}_{h}' for k in ('mfe','mae','return') for a in ('','_atr')]]
+    from engine.live.data.quant_features_pre_v165 import NUMERIC
+    cols=list(dict.fromkeys([*cols,*NUMERIC]))
     parts=[]
     for rel,digest in entries:
         p=Path(root)/rel
@@ -37,7 +39,7 @@ def main():
     if not (root/'summary.json').exists() or (root/'RUNNING').exists():st.warning('La corrida V1.6 debe estar completa para abrir el catálogo.');return
     m=json.loads((root/'summary.json').read_text());plan=json.loads((root/'plan.json').read_text())
     if m.get('version')!=core.VERSION or m.get('phase')!='COMPLETE' or sha(root/'plan.json')!=m['plan_sha256']:st.error('Manifiesto inválido');return
-    mode=st.radio('Vista',['Análisis automático','Casos buenos / malos','Matriz de confluencias','Cobertura'],horizontal=True)
+    mode=st.radio('Vista',['Análisis automático','Visor LONG 3m','Casos buenos / malos','Matriz de confluencias','Cobertura'],horizontal=True)
     ranking_row = None
     if mode=='Análisis automático':
         from dashboard.views.quant_features_confluence_auto_v161 import render
@@ -47,12 +49,24 @@ def main():
         if ranking_row is None:
             return
         par = next(parent for parent in m['parents'] if parent['name'] == ranking_row['run'])
+    elif mode=='Visor LONG 3m':
+        parents = [v for v in m['parents'] if 3 in json.loads((Path(v['path'])/'summary.json').read_text())['tfs']]
+        if not parents:
+            st.info('La corrida carece de datos de 3 minutos.')
+            return
+        par = parents[0] if len(parents)==1 else st.selectbox('Fuente 3m', parents, format_func=lambda v:v['name'])
     else:
         par = st.selectbox('Corrida original', m['parents'], format_func=lambda x:x['name'])
     run = Path(par['path'])
     sp = run/'summary.json'
     if sha(sp)!=par['summary_sha256']:st.error('Padre alterado');return
     s=json.loads(sp.read_text())
+    if mode=='Visor LONG 3m':
+        from dashboard.views.quant_features_long_view_v166 import strategy_view
+        trade = strategy_view(root,m,s,run)
+        if trade is not None:
+            render_chart(root,m,plan,run,s,trade,3,'LONG',30,ranked=True,trade=trade)
+        return
     if ranking_row is not None:
         inspect_rank(root, m, plan, run, s, ranking_row)
         return
@@ -103,7 +117,8 @@ def render_chart(root,m,plan,run,s,selected,tf,side,h,ranked=False,trade=None):
         return
     row=matches.iloc[0];context=str(row.pair_id)+'_'+str(tf)+'_'+symbol
     if ranked:
-        st.subheader(f'{symbol} · {side} · {tf}m · {selected.outcome}')
+        result_label = selected.outcome if trade is None else f'Salida simulada: {trade.resultado}'
+        st.subheader(f'{symbol} · {side} · {tf}m · {result_label}')
         st.caption(f'Cierre de la señal: {pd.to_datetime(selected.close_ms, unit="ms", utc=True)} · Horizonte: {h} min')
     show=st.checkbox('Mostrar POST en los cinco gráficos',ranked,key='v16_post_'+str(ranked)+context);pre=st.slider('Velas PRE',30,200,120);post=st.slider('Velas POST',1,120,min(120, max(1, ceil(h/tf))) if ranked else 60) if show else 0;scale=st.selectbox('Escala de estructuras CVD',core.SCALES,index=1)
     try:
@@ -143,8 +158,12 @@ def inspect_rank(root, m, plan, run, parent, rank):
         st.error('El detalle no reconcilia con la matriz: ' + str(exc))
         return
     key = '|'.join([m['plan_sha256'], *(str(rank[k]) for k in KEY), period, group])
-    if st.radio('Detalle de la fila', ['Casos y gráficos','Backtest TP/SL 1m'], horizontal=True) == 'Backtest TP/SL 1m':
-        from dashboard.views.quant_features_tp_sl_v163_view import render_backtest
+    detail = st.radio('Detalle de la fila', ['Casos y gráficos','Backtest TP/SL 1m','Matriz de ejecución'], horizontal=True)
+    if detail != 'Casos y gráficos':
+        if detail == 'Matriz de ejecución':
+            from dashboard.views.quant_features_execution_v164_view import render_execution as render_backtest
+        else:
+            from dashboard.views.quant_features_tp_sl_v163_view import render_backtest
         try:
             trade = render_backtest(cases, m, parent, rank, key)
         except (ValueError, OSError) as exc:
@@ -153,7 +172,7 @@ def inspect_rank(root, m, plan, run, parent, rank):
         if trade is not None:
             picked = cases[cases.symbol.eq(trade.symbol) & cases.pair_id.eq(trade.pair_id)
                            & cases.close_ms.eq(trade.close_ms)].iloc[0]
-            render_chart(root,m,plan,run,parent,picked,tf,side,h,ranked=True,trade=trade)
+            render_chart(root,m,plan,run,parent,picked,tf,side,int(trade.get("exit_min",h)),ranked=True,trade=trade)
         return
     selected = pick_case(st, cases, rank, key)
     if selected is not None:
