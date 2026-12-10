@@ -96,7 +96,7 @@ def main():
     n=st.selectbox('Caso individual',list(range(len(e))),format_func=lambda i:f'{i+1} · {e.symbol.iloc[i]} · {pd.to_datetime(e.close_ms.iloc[i],unit="ms",utc=True)} · {e.outcome.iloc[i]}')
     render_chart(root,m,plan,run,s,e.iloc[n],tf,side,h)
 
-def render_chart(root,m,plan,run,s,selected,tf,side,h,ranked=False):
+def render_chart(root,m,plan,run,s,selected,tf,side,h,ranked=False,trade=None):
     symbol=str(selected.symbol);rel=f'cases/{run.name}/{symbol}.csv.gz';full=read_checked(str(root/rel),m['file_hashes'][rel]);matches=full[full.pair_id.eq(selected.pair_id)&full.tf.eq(tf)&full.direction.eq(side)&full.close_ms.eq(selected.close_ms)]
     if len(matches) != 1:
         st.error('No se pudo identificar un único par en el catálogo original.')
@@ -113,7 +113,11 @@ def render_chart(root,m,plan,run,s,selected,tf,side,h,ranked=False):
         arc=archive_snapshot(Path(m['root']),[symbol],days)[symbol]
         if any(d in plan['archives'][symbol] and v!=plan['archives'][symbol][d] for d,v in arc.items()):st.warning('Los archivos actuales difieren del plan congelado. Gráfico no comparable con catálogo; crear una nueva corrida.');return
         strict,direct,diag,q,archives=read_live_window(s['dataset'],symbol,s['source_hashes'][symbol],m['root'],tf,int(tt[0]),int(tt[-1]),sig);comparison_panel(tt,tf,strict,direct,q,'v16_'+context)
-        fig,audit,x,levels,markers,post_table=chart(b,t,row,direct,show,pre,post,scale);footprint_panel(fig,b,t,row,show,pre,post,m['root'],'v16_'+context)
+        fig,audit,x,levels,markers,post_table=chart(b,t,row,direct,show,pre,post,scale)
+        if trade is not None and show:
+            from dashboard.views.quant_features_tp_sl_v163_view import overlay_trade
+            overlay_trade(fig, trade)
+        footprint_panel(fig,b,t,row,show,pre,post,m['root'],'v16_'+context)
         with st.expander('Confluencias congeladas en la detección',expanded=True):st.dataframe(pd.DataFrame({'pattern':core.PATTERNS,'value':[row.get(k) for k in core.PATTERNS]}),use_container_width=True)
         with st.expander('Estructuras y activaciones causales'):st.dataframe(levels,use_container_width=True);st.dataframe(markers,use_container_width=True);st.download_button('Exportar estructuras',levels.to_csv(index=False).encode(),'confluence_v16_structures.csv')
         if show:
@@ -139,6 +143,18 @@ def inspect_rank(root, m, plan, run, parent, rank):
         st.error('El detalle no reconcilia con la matriz: ' + str(exc))
         return
     key = '|'.join([m['plan_sha256'], *(str(rank[k]) for k in KEY), period, group])
+    if st.radio('Detalle de la fila', ['Casos y gráficos','Backtest TP/SL 1m'], horizontal=True) == 'Backtest TP/SL 1m':
+        from dashboard.views.quant_features_tp_sl_v163_view import render_backtest
+        try:
+            trade = render_backtest(cases, m, parent, rank, key)
+        except (ValueError, OSError) as exc:
+            st.error(f'No se pudo reconstruir el backtest: {exc}')
+            return
+        if trade is not None:
+            picked = cases[cases.symbol.eq(trade.symbol) & cases.pair_id.eq(trade.pair_id)
+                           & cases.close_ms.eq(trade.close_ms)].iloc[0]
+            render_chart(root,m,plan,run,parent,picked,tf,side,h,ranked=True,trade=trade)
+        return
     selected = pick_case(st, cases, rank, key)
     if selected is not None:
         render_chart(root,m,plan,run,parent,selected,tf,side,h,ranked=True)
