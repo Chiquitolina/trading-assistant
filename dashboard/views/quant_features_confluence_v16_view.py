@@ -1,5 +1,6 @@
 """All-TF retrospective case explorer and frozen PRE confluence matrix."""
 import argparse,sys,json
+from math import ceil
 from pathlib import Path
 import numpy as np
 import pandas as pd
@@ -37,14 +38,24 @@ def main():
     m=json.loads((root/'summary.json').read_text());plan=json.loads((root/'plan.json').read_text())
     if m.get('version')!=core.VERSION or m.get('phase')!='COMPLETE' or sha(root/'plan.json')!=m['plan_sha256']:st.error('Manifiesto inválido');return
     mode=st.radio('Vista',['Análisis automático','Casos buenos / malos','Matriz de confluencias','Cobertura'],horizontal=True)
+    ranking_row = None
     if mode=='Análisis automático':
         from dashboard.views.quant_features_confluence_auto_v161 import render
-        matrix_file='confluence_matrix.csv'
-        render(read_checked(str(root/matrix_file),m['file_hashes'][matrix_file]))
-        return
-    par=st.selectbox('Corrida original',m['parents'],format_func=lambda x:x['name']);run=Path(par['path']);sp=run/'summary.json'
+        matrix_file = 'confluence_matrix.csv'
+        digest = m['file_hashes'][matrix_file]
+        ranking_row = render(read_checked(str(root/matrix_file),digest), digest)
+        if ranking_row is None:
+            return
+        par = next(parent for parent in m['parents'] if parent['name'] == ranking_row['run'])
+    else:
+        par = st.selectbox('Corrida original', m['parents'], format_func=lambda x:x['name'])
+    run = Path(par['path'])
+    sp = run/'summary.json'
     if sha(sp)!=par['summary_sha256']:st.error('Padre alterado');return
     s=json.loads(sp.read_text())
+    if ranking_row is not None:
+        inspect_rank(root, m, plan, run, s, ranking_row)
+        return
     c=st.columns(4);tf=c[0].selectbox('TF',s['tfs'],format_func=lambda x:'1h' if x==60 else f'{x}m');side=c[1].selectbox('Dirección',['LONG','SHORT']);h=c[2].selectbox('Horizonte POST (min)',s['horizons']);profile=c[3].selectbox('Cohorte',list(PROFILES_ALL)+(['RAW (pares solapados)'] if mode=='Casos buenos / malos' else []))
     if mode=='Cobertura':
         z=read_checked(str(root/'coverage.csv'),m['file_hashes']['coverage.csv']);st.dataframe(z[z.run.eq(run.name)&z.tf.eq(tf)],use_container_width=True);return
@@ -82,8 +93,19 @@ def main():
     st.caption('Selección retrospectiva por resultado. Ocultar POST no convierte la selección en prueba ciega.')
     if not len(e):st.info('Sin coincidencias');return
     cols=['symbol','pair_id','close_ms','outcome','mfe'+suffix,'mae'+suffix,'return'+suffix,'flow_status','p_cvd_div','p_delta_div','p_volume_div','p_footprint_edge_div','p_triple_anchor'];extras=st.multiselect('Atributos adicionales',list(core.PATTERNS)+['height_atr','pullback_impulse_pct','speed_ratio','h2_delta_pct','h2_poc_rel','i2_aligned_delta_pct','cvd_h2_minus_h1'],key='extras');st.dataframe(e[list(dict.fromkeys(cols+extras))],use_container_width=True);st.download_button('Exportar casos y confluencias',e.to_csv(index=False).encode(),'confluence_v16_cases.csv')
-    n=st.selectbox('Caso individual',list(range(len(e))),format_func=lambda i:f'{i+1} · {e.symbol.iloc[i]} · {pd.to_datetime(e.close_ms.iloc[i],unit="ms",utc=True)} · {e.outcome.iloc[i]}');selected=e.iloc[n];symbol=str(selected.symbol);rel=f'cases/{run.name}/{symbol}.csv.gz';full=read_checked(str(root/rel),m['file_hashes'][rel]);row=full[full.pair_id.eq(selected.pair_id)&full.tf.eq(tf)&full.direction.eq(side)].iloc[0];context=str(row.pair_id)+'_'+str(tf)+'_'+symbol
-    show=st.checkbox('Mostrar POST en los cinco gráficos',False,key='v16_post_'+context);pre=st.slider('Velas PRE',30,200,120);post=st.slider('Velas POST',1,120,60) if show else 0;scale=st.selectbox('Escala de estructuras CVD',core.SCALES,index=1)
+    n=st.selectbox('Caso individual',list(range(len(e))),format_func=lambda i:f'{i+1} · {e.symbol.iloc[i]} · {pd.to_datetime(e.close_ms.iloc[i],unit="ms",utc=True)} · {e.outcome.iloc[i]}')
+    render_chart(root,m,plan,run,s,e.iloc[n],tf,side,h)
+
+def render_chart(root,m,plan,run,s,selected,tf,side,h,ranked=False):
+    symbol=str(selected.symbol);rel=f'cases/{run.name}/{symbol}.csv.gz';full=read_checked(str(root/rel),m['file_hashes'][rel]);matches=full[full.pair_id.eq(selected.pair_id)&full.tf.eq(tf)&full.direction.eq(side)&full.close_ms.eq(selected.close_ms)]
+    if len(matches) != 1:
+        st.error('No se pudo identificar un único par en el catálogo original.')
+        return
+    row=matches.iloc[0];context=str(row.pair_id)+'_'+str(tf)+'_'+symbol
+    if ranked:
+        st.subheader(f'{symbol} · {side} · {tf}m · {selected.outcome}')
+        st.caption(f'Cierre de la señal: {pd.to_datetime(selected.close_ms, unit="ms", utc=True)} · Horizonte: {h} min')
+    show=st.checkbox('Mostrar POST en los cinco gráficos',ranked,key='v16_post_'+str(ranked)+context);pre=st.slider('Velas PRE',30,200,120);post=st.slider('Velas POST',1,120,min(120, max(1, ceil(h/tf))) if ranked else 60) if show else 0;scale=st.selectbox('Escala de estructuras CVD',core.SCALES,index=1)
     try:
         b,t=load_bars(s['dataset'],symbol,tf,s['source_hashes'][symbol]);lo,hi=window(t,row,show,pre,post);tt=t[lo:hi];days=requested_days(tt[0],tt[-1],tf);sig=signature(m['root'],symbol,days)
         # Live chart must not silently differ from frozen PRE archive availability.
@@ -97,4 +119,28 @@ def main():
         if show:
             with st.expander('POST: H2 original y extremo anterior',expanded=True):st.dataframe(post_table,use_container_width=True);st.download_button('Exportar reconfirmaciones',post_table.to_csv(index=False).encode(),'confluence_v16_post.csv')
     except Exception as exc:st.error('No se pudo reconstruir la ventana: '+str(exc))
+def inspect_rank(root, m, plan, run, parent, rank):
+    from dashboard.views.quant_features_cases_v162 import cases_for_row, pick_case
+    from dashboard.views.quant_features_confluence_auto_v161 import KEY
+    tf, side, h = int(rank.tf), rank.direction, int(rank.horizon_min)
+    st.subheader(f"{rank.pattern} · {tf}m {side} · POST {h} min · {rank.profile}")
+    period_options = {'Comprobación': ('check',), 'Desarrollo': ('dev',),
+                      'Ambos períodos': ('dev','check')}
+    controls = st.columns(2)
+    period = controls[0].selectbox('Período de los casos', list(period_options))
+    buckets = {'Con patrón':'YES', 'Sin patrón':'NO', 'Desconocido':'UNKNOWN'}
+    group = controls[1].selectbox('Grupo de casos', list(buckets))
+    entries = tuple((f'cases/{run.name}/{sym}.csv.gz', m['file_hashes'][f'cases/{run.name}/{sym}.csv.gz'])
+                    for sym in m['symbols'])
+    catalog = read_catalog(str(root), entries, h)
+    try:
+        cases = cases_for_row(catalog, rank, m, parent, period_options[period], buckets[group], classify_rows)
+    except ValueError as exc:
+        st.error('El detalle no reconcilia con la matriz: ' + str(exc))
+        return
+    key = '|'.join([m['plan_sha256'], *(str(rank[k]) for k in KEY), period, group])
+    selected = pick_case(st, cases, rank, key)
+    if selected is not None:
+        render_chart(root,m,plan,run,parent,selected,tf,side,h,ranked=True)
+
 if __name__=='__main__':main()

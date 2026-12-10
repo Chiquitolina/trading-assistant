@@ -66,7 +66,8 @@ def compare_matrix(matrix):
         na_position='last', ignore_index=True)
 
 
-def render(matrix):
+def render(matrix, scope):
+    from dashboard.views.quant_features_cases_v162 import selected_position
     import streamlit as st
 
     st.subheader('Análisis automático de confluencias')
@@ -95,13 +96,21 @@ def render(matrix):
     st.caption('Los dos primeros grupos se ordenan por la menor diferencia absoluta de los dos períodos. '
                'Se muestran asociaciones descriptivas. Los contextos se solapan y explorar muchos patrones '
                'puede producir diferencias por azar.')
-    for category in [UP, DOWN, VARIABLE, SMALL, MISSING]:
-        group = ranking[ranking.lectura.eq(category)]
-        with st.expander(f'{category} ({len(group)})', expanded=category == UP):
-            if group.empty:
-                st.write('Sin comparaciones en este grupo.')
-            else:
-                table = group[columns].set_axis(labels, axis=1)
-                st.dataframe(table.round(2), use_container_width=True)
+    totals = ranking.lectura.value_counts()
+    category = st.selectbox('Grupo del ranking', [UP, DOWN, VARIABLE, SMALL, MISSING],
+                            format_func=lambda name: f'{name} ({totals.get(name, 0)})')
+    group = ranking[ranking.lectura.eq(category)].reset_index(drop=True)
+    selected = None
+    if group.empty:
+        st.info('Sin comparaciones en este grupo.')
+    else:
+        table = group[columns].set_axis(labels, axis=1).round(2)
+        table.insert(6, 'Buenos con patrón (casos)', group.buenos_check_YES)
+        st.write('Seleccioná una fila para ver sus casos. Las cantidades en la tabla corresponden a comprobación.')
+        idx = selected_position(st, table, 'rank_' + scope + category, 'Comparación para abrir',
+                                lambda i: ' · '.join(str(group.iloc[i][k]) for k in KEY))
+        if idx is not None:
+            selected = group.iloc[idx]
     st.download_button('Descargar todas las comparaciones (CSV)',
                        ranking.to_csv(index=False).encode('utf-8-sig'), 'confluencias_automaticas.csv')
+    return selected
