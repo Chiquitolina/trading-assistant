@@ -136,7 +136,11 @@ def render(matrix,scope,load_context=None,manifest=None,classify=None,replay=Non
     from dashboard.views.quant_features_confluence_auto_v161 import render as original
     from dashboard.views.quant_features_cases_v162 import selected_position
     st.subheader('Research Ranking · V1.6.8-C.4')
-    mode=st.radio('Tipo de investigación',['Contribución del patrón (original)','Calidad absoluta','Rentabilidad individual','Métricas individuales avanzadas','Rentabilidad de cuenta','Optimización automática de cartera','Auditoría de oportunidades y horizontales'],horizontal=True)
+    mode=st.radio('Tipo de investigación',['Contribución del patrón (original)','Calidad absoluta','Rentabilidad individual','Métricas individuales avanzadas','Rentabilidad de cuenta','Optimización automática de cartera','Auditoría de oportunidades y horizontales','Detector de estructura y contexto'],horizontal=True)
+    if mode=='Detector de estructura y contexto':
+        from dashboard.views.quant_features_structure_v168c62_view import render as render_c62
+        if source_root is None:st.error('Falta ruta de la fuente');return None
+        render_c62(source_root);return None
     if mode=='Auditoría de oportunidades y horizontales':
         from dashboard.views.quant_features_opportunity_v168c61_view import render as render_c61
         if source_root is None:st.error('Falta ruta de la fuente');return None
