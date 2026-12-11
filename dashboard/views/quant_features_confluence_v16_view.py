@@ -116,6 +116,10 @@ def render_chart(root,m,plan,run,s,selected,tf,side,h,ranked=False,trade=None):
         st.error('No se pudo identificar un único par en el catálogo original.')
         return
     row=matches.iloc[0];context=str(row.pair_id)+'_'+str(tf)+'_'+symbol
+    # UQ_INSPECTOR_V168C2_HOOK
+    from dashboard.views.quant_features_inspector_v168c2 import render as render_uq_inspector
+    if not render_uq_inspector(root, m, run, row, selected, h, trade=trade):
+        return
     if ranked:
         result_label = selected.outcome if trade is None else f'Salida simulada: {trade.resultado}'
         st.subheader(f'{symbol} · {side} · {tf}m · {result_label}')
