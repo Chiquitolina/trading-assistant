@@ -67,7 +67,7 @@ def chart(grid,origin,row,atlas,tf,pre_min,post_min,show_post,show_volume=True,s
 
 def render(root):
     import streamlit as st
-    root=Path(root).resolve();st.subheader('Detector de estructura y contexto · C.6.2')
+    root=Path(root).resolve();st.subheader('Detector de estructura y contexto · C.6.2.2')
     st.caption('Estructura primero. Todos los contactos de niveles confirmados, sin exigir RSI ni CVD. Datos históricos, no detector live. Resultados descriptivos; las señales y los niveles se solapan.')
     runs=[]
     for p in sorted(root.parent.iterdir()):
@@ -85,7 +85,10 @@ def render(root):
     try:f=get('contacts.csv.gz');z=get('outcomes.csv.gz');atlas=get('atlas.csv.gz');stats=get('stats.csv');daily=get('daily.csv');coverage=get('coverage.csv')
     except (ValueError,OSError,KeyError) as exc:st.error(str(exc));return
     c=st.columns(3);c[0].metric('Contactos',len(f));c[1].metric('Compresiones',m['compressions']);c[2].metric('Símbolos',len(m['symbols']))
-    mode=st.radio('Vista',['Contactos y gráfico','Estadística de compresión','Atlas de horizontales','Cobertura'],horizontal=True)
+    mode=st.radio('Vista',['Contactos y gráfico','Estadística de compresión','Atlas de horizontales','Atlas 15D · Horizontales 30m','Cobertura'],horizontal=True)
+    if mode=='Atlas 15D · Horizontales 30m':
+        from dashboard.views.quant_features_atlas_v168c622 import render_atlas
+        render_atlas(st,m,atlas,f);return
     if mode=='Cobertura':st.dataframe(coverage,use_container_width=True);return
     c=st.columns(4);symbol=c[0].selectbox('Símbolo',['Todos',*m['symbols']]);method=c[1].selectbox('Método',['Todos',*sorted(coverage.method.unique())]);tf=c[2].selectbox('TF horizontal',['Todos',*m['tfs']]);period=c[3].selectbox('Período',['Todos','dev','check'])
     q=f.copy();lv=atlas.copy()
