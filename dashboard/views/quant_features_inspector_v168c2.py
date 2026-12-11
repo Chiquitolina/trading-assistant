@@ -189,7 +189,7 @@ def render(root,m,run,row,selected,h,trade=None):
     else: st.caption('Snapshot congelado: '+label+' · Coincidencia exacta de señal, fuente y padre verificados. No se recalculan históricos.')
     if warnings:
         with st.expander('Fuentes no utilizadas / advertencias'): st.write(warnings)
-    tabs=st.tabs(['Resumen PRE','Contexto y evolución','Estructura y Room','Ejecución / POST'])
+    tabs=st.tabs(['Resumen PRE','Contexto y evolución','Estructura y Room','Ejecución / POST','CVD–Volumen 1m'])
     with tabs[0]:
         specs=card_specs(row,b)
         for i in range(0,len(specs),3):
@@ -230,5 +230,8 @@ def render(root,m,run,row,selected,h,trade=None):
             else:
                 st.dataframe(pd.DataFrame([(label,value(row,f'{field}_{h}','pct')) for label,field in [('MFE','mfe'),('MAE','mae'),('Retorno','return')]],columns=['Variable','Valor']),hide_index=True,use_container_width=True)
                 st.caption(f'Excursiones del catálogo V1.6 a {h} min; no representan fills ni retorno neto de una cuenta.')
+    with tabs[4]:
+        from dashboard.views.quant_features_cvd_volume_v168c3_view import render as render_dynamics
+        render_dynamics(root,run,row,key)
     if layout == 'Resumen + gráfico': st.markdown('### Gráfico técnico original')
     return layout != 'Sólo resumen'
