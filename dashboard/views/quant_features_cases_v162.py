@@ -44,6 +44,47 @@ def cases_for_row(catalog, rank, manifest, parent, periods, bucket, classify):
     return pd.concat(parts, ignore_index=True).sort_values(['close_ms','symbol','pair_id'])
 
 
+def economic_fields(cases,h,fee=4.,slip=1.):
+    from dashboard.views.quant_features_ranking_v168c4 import net_return,safe_ratio
+    z=cases.copy()
+    fields=[f'{k}{a}_{h}' for k in ('mfe','mae','return') for a in ('','_atr')]
+    for field in fields:
+        if field not in z:z[field]=float('nan')
+    z.loc[z.outcome.eq('CENSORED'),fields]=float('nan')
+    z['net_est_pct']=net_return(z[f'return_{h}'],z.direction,fee,slip)
+    z['excursion_ratio']=safe_ratio(z[f'mfe_{h}'],z[f'mae_{h}'])
+    z['economic_result']='Sin dato'
+    z.loc[z.net_est_pct.gt(0),'economic_result']='Positivo neto'
+    z.loc[z.net_est_pct.lt(0),'economic_result']='Negativo neto'
+    z.loc[z.net_est_pct.eq(0),'economic_result']='Neutro neto'
+    z['comision_bps']=fee;z['deslizamiento_bps']=slip
+    return z
+
+
+def economic_case_controls(st,cases,h,key,unit='atr',fee_default=4.,slip_default=1.):
+    c=st.columns(2)
+    fee=c[0].number_input('Comisión por lado (bps)',0.,100.,float(fee_default),.5,key='fee_'+key)
+    slip=c[1].number_input('Deslizamiento por lado (bps)',0.,100.,float(slip_default),.5,key='slip_'+key)
+    z=economic_fields(cases,h,fee,slip)
+    st.caption('Resultado económico = retorno neto estimado al cierre del POST, sin TP/SL ni restricciones de capital. Calidad del recorrido es independiente. MAE se muestra como magnitud positiva.')
+    c=st.columns(2)
+    economic=c[0].selectbox('Resultado económico',['Todos','Positivo neto','Negativo neto','Neutro neto','Sin dato'],key='econ_'+key)
+    suffix=f'_atr_{h}' if unit=='atr' else f'_{h}'
+    orders={'Fecha':('close_ms',True),'Mayor retorno neto':('net_est_pct',False),'Mayor retorno bruto':(f'return_{h}',False),'Mayor MFE (%)':(f'mfe_{h}',False),'Menor MAE (%)':(f'mae_{h}',True),'Mayor MFE (ATR)':(f'mfe_atr_{h}',False),'Menor MAE (ATR)':(f'mae_atr_{h}',True),'Mayor MFE/MAE':('excursion_ratio',False),'Mayor tasa de calidad (GOOD primero)':('quality_priority',True)}
+    order=c[1].selectbox('Orden de divergencias',list(orders),key='order_'+key)
+    if economic!='Todos':z=z[z.economic_result.eq(economic)]
+    with st.expander('Filtros económicos y de recorrido'):
+        for label,field,op,default in [('Retorno neto mínimo (%)','net_est_pct','ge',0.),('MFE mínimo (%)',f'mfe_{h}','ge',0.),('MAE máximo (%)',f'mae_{h}','le',1.),('Relación MFE/MAE mínima','excursion_ratio','ge',1.)]:
+            c=st.columns(2)
+            active=c[0].checkbox(label,False,key=field+'_enabled_'+key)
+            if active:
+                value=c[1].number_input(label,value=default,step=.1,key=field+'_value_'+key)
+                z=z[getattr(z[field],op)(value)]
+    z=z.assign(quality_priority=z.outcome.ne('GOOD_LOW_ADVERSE').astype(int))
+    col,asc=orders[order]
+    return z.sort_values(list(dict.fromkeys([col,'close_ms','symbol','pair_id'])),ascending=[asc]+[True]*(len(set([col,'close_ms','symbol','pair_id']))-1),na_position='last').reset_index(drop=True)
+
+
 def pick_case(st, cases, rank, key):
     h = int(rank['horizon_min'])
     valid = cases[cases.outcome.ne('CENSORED')]
@@ -61,19 +102,22 @@ def pick_case(st, cases, rank, key):
     label = st.selectbox('Casos para abrir', [*outcomes, *sorted(cases.outcome.unique())],
                          key='outcomes_' + key)
     visible = (outcomes[label] if label in outcomes else cases[cases.outcome.eq(label)]).copy()
+    visible=economic_case_controls(st,visible,h,'rank_'+key,fee_default=rank.get('comision_bps',4.),slip_default=rank.get('deslizamiento_bps',1.))
     if visible.empty:
         st.info('No hay casos en este grupo.')
         return None
     visible['hora'] = pd.to_datetime(visible.close_ms, unit='ms', utc=True)
-    fields = {'symbol':'Activo', 'hora':'Señal UTC', 'periodo':'Período', 'outcome':'Resultado',
+    fields = {'symbol':'Activo', 'hora':'Señal UTC', 'periodo':'Período', 'outcome':'Calidad ATR', 'economic_result':'Resultado económico', 'net_est_pct':'Retorno neto estimado (%)',
               f'return_{h}':'Retorno bruto (%)', f'mfe_{h}':'Favorable (%)',
-              f'mae_{h}':'Adverso (%)', 'flow_status':'Cobertura de flujo', 'pair_id':'Par'}
+              f'mae_{h}':'Adverso (%)', f'mfe_atr_{h}':'MFE (ATR)', f'mae_atr_{h}':'MAE (ATR)', 'excursion_ratio':'MFE/MAE', 'flow_status':'Cobertura de flujo', 'pair_id':'Par'}
     # An incomplete POST has no eligible realized outcome at this horizon.
     visible.loc[visible.outcome.eq('CENSORED'), [f'return_{h}', f'mfe_{h}', f'mae_{h}']] = float('nan')
     table = visible[list(fields)].rename(columns=fields).reset_index(drop=True)
-    st.download_button('Descargar estos casos (CSV)', table.to_csv(index=False).encode('utf-8-sig'),
+    st.download_button('Descargar estos casos (CSV)', visible.to_csv(index=False).encode('utf-8-sig'),
                        'casos_de_la_fila.csv')
     st.write('Seleccioná un caso para abrir sus cinco gráficos.')
-    i = selected_position(st, table, key + label, 'Caso para graficar',
+    from hashlib import sha256
+    identity=sha256(visible[['symbol','pair_id','close_ms']].to_csv(index=False).encode()).hexdigest()[:20]
+    i = selected_position(st, table, key + label + identity, 'Caso para graficar',
                           lambda n: f"{table.iloc[n]['Activo']} · {table.iloc[n]['Señal UTC']} · {table.iloc[n]['Par']}")
     return None if i is None else visible.iloc[i]

@@ -42,10 +42,17 @@ def main():
     mode=st.radio('Vista',['Análisis automático','Visor LONG 3m','Casos buenos / malos','Matriz de confluencias','Cobertura'],horizontal=True)
     ranking_row = None
     if mode=='Análisis automático':
-        from dashboard.views.quant_features_confluence_auto_v161 import render
+        from dashboard.views.quant_features_ranking_v168c4 import render
+        from dashboard.views.quant_features_tp_sl_v163_view import replay_paths
+        def load_context(name,h):
+            par=next(x for x in m['parents'] if x['name']==name)
+            sp=Path(par['path'])/'summary.json'
+            if sha(sp)!=par['summary_sha256']:raise ValueError('Padre alterado')
+            entries=tuple((f'cases/{name}/{sym}.csv.gz',m['file_hashes'][f'cases/{name}/{sym}.csv.gz']) for sym in m['symbols'])
+            return read_catalog(str(root),entries,h),json.loads(sp.read_text())
         matrix_file = 'confluence_matrix.csv'
         digest = m['file_hashes'][matrix_file]
-        ranking_row = render(read_checked(str(root/matrix_file),digest), digest)
+        ranking_row = render(read_checked(str(root/matrix_file),digest), digest+m['plan_sha256'],load_context,m,classify_rows,replay_paths)
         if ranking_row is None:
             return
         par = next(parent for parent in m['parents'] if parent['name'] == ranking_row['run'])
@@ -103,10 +110,12 @@ def main():
     pat=st.selectbox('Patrón PRE',['Todos',*core.PATTERNS]);bucket=st.selectbox('Presencia',['Todos','YES','NO','UNKNOWN'])
     if pat!='Todos' and bucket!='Todos':e=e[e[pat].eq(1) if bucket=='YES' else e[pat].eq(0) if bucket=='NO' else ~e[pat].isin([0,1])]
     if st.checkbox('Sólo Base–H2 reconciliados',False):e=e[e.flow_status.eq('OK')]
-    suffix=f'_atr_{h}' if unit=='atr' else f'_{h}';sort=st.selectbox('Orden',['Fecha','MFE descendente','MAE ascendente','Retorno descendente']);col,ascending={'Fecha':('close_ms',True),'MFE descendente':('mfe'+suffix,False),'MAE ascendente':('mae'+suffix,True),'Retorno descendente':('return'+suffix,False)}[sort];e=e.sort_values(col,ascending=ascending).reset_index(drop=True)
+    from dashboard.views.quant_features_cases_v162 import economic_case_controls
+    suffix=f'_atr_{h}' if unit=='atr' else f'_{h}'
+    e=economic_case_controls(st,e,h,'raw_'+run.name+str(tf)+side+str(h)+profile,unit=unit)
     st.caption('Selección retrospectiva por resultado. Ocultar POST no convierte la selección en prueba ciega.')
     if not len(e):st.info('Sin coincidencias');return
-    cols=['symbol','pair_id','close_ms','outcome','mfe'+suffix,'mae'+suffix,'return'+suffix,'flow_status','p_cvd_div','p_delta_div','p_volume_div','p_footprint_edge_div','p_triple_anchor'];extras=st.multiselect('Atributos adicionales',list(core.PATTERNS)+['height_atr','pullback_impulse_pct','speed_ratio','h2_delta_pct','h2_poc_rel','i2_aligned_delta_pct','cvd_h2_minus_h1'],key='extras');st.dataframe(e[list(dict.fromkeys(cols+extras))],use_container_width=True);st.download_button('Exportar casos y confluencias',e.to_csv(index=False).encode(),'confluence_v16_cases.csv')
+    cols=['symbol','pair_id','close_ms','outcome','economic_result','net_est_pct','excursion_ratio',*[f'{k}_{h}' for k in ('mfe','mae','return')],*[f'{k}_atr_{h}' for k in ('mfe','mae','return')],'flow_status','p_cvd_div','p_delta_div','p_volume_div','p_footprint_edge_div','p_triple_anchor'];extras=st.multiselect('Atributos adicionales',list(core.PATTERNS)+['height_atr','pullback_impulse_pct','speed_ratio','h2_delta_pct','h2_poc_rel','i2_aligned_delta_pct','cvd_h2_minus_h1'],key='extras');st.dataframe(e[list(dict.fromkeys(cols+extras))],use_container_width=True);st.download_button('Exportar casos y confluencias',e.to_csv(index=False).encode(),'confluence_v16_cases.csv')
     n=st.selectbox('Caso individual',list(range(len(e))),format_func=lambda i:f'{i+1} · {e.symbol.iloc[i]} · {pd.to_datetime(e.close_ms.iloc[i],unit="ms",utc=True)} · {e.outcome.iloc[i]}')
     render_chart(root,m,plan,run,s,e.iloc[n],tf,side,h)
 
@@ -150,9 +159,9 @@ def inspect_rank(root, m, plan, run, parent, rank):
     period_options = {'Comprobación': ('check',), 'Desarrollo': ('dev',),
                       'Ambos períodos': ('dev','check')}
     controls = st.columns(2)
-    period = controls[0].selectbox('Período de los casos', list(period_options))
+    period = controls[0].selectbox('Período de los casos', list(period_options),index=1 if rank.get('periodo_ranking')=='dev' else 0,key='rank_period_'+str(rank.get('periodo_ranking','check')))
     buckets = {'Con patrón':'YES', 'Sin patrón':'NO', 'Desconocido':'UNKNOWN'}
-    group = controls[1].selectbox('Grupo de casos', list(buckets))
+    group = controls[1].selectbox('Grupo de casos', list(buckets),index=1 if rank.get('grupo')=='NO' else 0,key='rank_bucket_'+str(rank.get('grupo','YES')))
     entries = tuple((f'cases/{run.name}/{sym}.csv.gz', m['file_hashes'][f'cases/{run.name}/{sym}.csv.gz'])
                     for sym in m['symbols'])
     catalog = read_catalog(str(root), entries, h)
@@ -161,7 +170,9 @@ def inspect_rank(root, m, plan, run, parent, rank):
     except ValueError as exc:
         st.error('El detalle no reconcilia con la matriz: ' + str(exc))
         return
-    key = '|'.join([m['plan_sha256'], *(str(rank[k]) for k in KEY), period, group])
+    key = '|'.join([m['plan_sha256'], *(str(rank[k]) for k in KEY), period, group,str(rank.get('comision_bps',4.)),str(rank.get('deslizamiento_bps',1.))])
+    if pd.notna(rank.get('account_tp_pct',np.nan)):
+        st.caption(f"Configuración del ranking de cuenta: TP {rank.account_tp_pct:g}% · SL {rank.account_sl_pct:g}% · {rank.account_slots} slots · {rank.account_order}. Para auditar el mismo escenario, usá Matriz de ejecución con esos parámetros, el mismo horizonte y un solo período.")
     detail = st.radio('Detalle de la fila', ['Casos y gráficos','Backtest TP/SL 1m','Matriz de ejecución'], horizontal=True)
     if detail != 'Casos y gráficos':
         if detail == 'Matriz de ejecución':
