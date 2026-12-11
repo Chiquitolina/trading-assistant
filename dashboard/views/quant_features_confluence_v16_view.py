@@ -52,7 +52,7 @@ def main():
             return read_catalog(str(root),entries,h),json.loads(sp.read_text())
         matrix_file = 'confluence_matrix.csv'
         digest = m['file_hashes'][matrix_file]
-        ranking_row = render(read_checked(str(root/matrix_file),digest), digest+m['plan_sha256'],load_context,m,classify_rows,replay_paths)
+        ranking_row = render(read_checked(str(root/matrix_file),digest), digest+m['plan_sha256'],load_context,m,classify_rows,replay_paths,source_root=root)
         if ranking_row is None:
             return
         par = next(parent for parent in m['parents'] if parent['name'] == ranking_row['run'])

@@ -131,12 +131,16 @@ def detailed_ranking(r,catalog,manifest,parent,classify,fee,slip,replay=None,set
     return result
 
 
-def render(matrix,scope,load_context=None,manifest=None,classify=None,replay=None):
+def render(matrix,scope,load_context=None,manifest=None,classify=None,replay=None,source_root=None):
     import streamlit as st
     from dashboard.views.quant_features_confluence_auto_v161 import render as original
     from dashboard.views.quant_features_cases_v162 import selected_position
     st.subheader('Research Ranking · V1.6.8-C.4')
-    mode=st.radio('Tipo de investigación',['Contribución del patrón (original)','Calidad absoluta','Rentabilidad individual','Métricas individuales avanzadas','Rentabilidad de cuenta'],horizontal=True)
+    mode=st.radio('Tipo de investigación',['Contribución del patrón (original)','Calidad absoluta','Rentabilidad individual','Métricas individuales avanzadas','Rentabilidad de cuenta','Optimización automática de cartera'],horizontal=True)
+    if mode=='Optimización automática de cartera':
+        from dashboard.views.quant_features_portfolio_v168c5_view import render as render_c5
+        if source_root is None:st.error('Falta ruta de la fuente');return None
+        render_c5(source_root);return None
     if mode.startswith('Contribución'):return original(matrix,scope)
     st.caption('Rankings retrospectivos. DEV y CHECK se mantienen separados; ambos son noviembre ya explorado. Los patrones, cohortes y horizontes se solapan. No constituye validación independiente.')
     c=st.columns(3)
