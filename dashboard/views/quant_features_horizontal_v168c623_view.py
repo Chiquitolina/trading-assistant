@@ -36,8 +36,10 @@ def chart(a,e,levels,states,start,end,show_states,*,bands=False,focus=None,asof=
     fig=go.Figure(go.Candlestick(x=dt(times),open=b[:,0],high=b[:,1],low=b[:,2],close=b[:,3],name='Precio 30m'))
     x=intervals(states,levels,start,end);x=x[x.state.isin(show_states)]
     if selected is not None:
-        # Snapshot view shows only future-free state at t, not full historical selection of these levels.
-        x=selected.copy();x['start_ms']=int(asof);x['end_ms']=np.minimum(x.last_ms,min(end,int(asof)+TF));x=x[x.start_ms.lt(x.end_ms)]
+        # Selected at t; show their actual history up to t, including dormant periods.
+        # Selection is as-of, not a claim that they were selected at earlier closes.
+        selected_keys=selected[KEY].drop_duplicates()
+        x=intervals(states[states.close_ms.le(int(asof))],levels,start,min(end,int(asof)),).merge(selected_keys,on=KEY,how='inner')
     for (state,method),g in x.groupby(['state','method']):
         xx=[];yy=[];labels=[]
         for r in g.itertuples():
@@ -106,8 +108,8 @@ def render_horizontal(st,m,atlas,contacts):
                 t=int(st.select_slider('Cierre de referencia',options=ts.tolist(),value=int(ts[-1]),format_func=lambda t:str(pd.to_datetime(t,unit='ms',utc=True))))
                 # Show only data up to the selected close; plot snapshot at the next interval.
                 snap=snapshot(window,t);snap=snap.merge(lv[KEY+['last_ms']],on=KEY,how='inner');snap=snap[snap.last_ms.gt(t)]
-                n=st.number_input('Máximo niveles por rol',min_value=1,max_value=20,value=3);selected=representatives(snap[snap.state.isin(visible)],int(n),include_lost='PERDIDO' in visible);st.dataframe(selected,use_container_width=True)
-                st.caption('Selección por estado y distancia al cierre, sin mirar el futuro. Suprime solapamientos directos sólo para la foto, no fusiona niveles. El gráfico termina en el siguiente intervalo sin mostrar su vela.')
+                n=st.number_input('Máximo niveles por rol',min_value=1,max_value=20,value=3);selected=representatives(snap[snap.state.isin(visible)],int(n),include_lost='PERDIDO' in visible);st.dataframe(selected.drop(columns=['last_ms']),use_container_width=True)
+                st.caption('Selección por estado y distancia al cierre, sin mirar el futuro. Suprime solapamientos directos sólo para la foto, no fusiona niveles. Se muestra la historia real de los niveles seleccionados hasta el cierre de referencia, incluidos tramos dormidos; no implica que estuvieran seleccionados en cierres anteriores.')
                 fig=chart(a[e<=t],e[e<=t],lv,window[window.close_ms.le(t)],start,min(end,t+TF),visible,bands=band,focus=None,asof=t,selected=selected,price_zoom=zoom)
             else:fig=chart(a,e,lv,window,start,end,visible,bands=band,focus=focus,visits=visits,price_zoom=zoom)
             st.plotly_chart(fig,use_container_width=True)
