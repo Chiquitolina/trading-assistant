@@ -69,6 +69,9 @@ def render(root):
     import streamlit as st
     root=Path(root).resolve();st.subheader('Detector de estructura y contexto · C.6.2.4')
     st.caption('Estructura primero. Todos los contactos de niveles confirmados, sin exigir RSI ni CVD. Datos históricos, no detector live. Resultados descriptivos; las señales y los niveles se solapan.')
+    if st.checkbox('Horizontal Reference Lab · LUX V1',False):
+        from dashboard.views.quant_features_lux_horizontal_v1_view import render_lux
+        render_lux(st,root);return
     runs=[]
     for p in sorted(root.parent.iterdir()):
         if not p.is_dir() or (p/'RUNNING').exists() or not (p/'summary.json').exists():continue
