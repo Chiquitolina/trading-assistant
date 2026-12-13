@@ -1,4 +1,7 @@
 import unittest
+import tempfile
+import json
+from pathlib import Path
 from unittest.mock import patch
 from types import SimpleNamespace
 import numpy as np
@@ -41,5 +44,57 @@ class V33(unittest.TestCase):
             a=v.early_events('S',b30,b1,t,t*2);b=v.early_events('S',b30.iloc[:1],b1.iloc[:2],t,t*2);pd.testing.assert_frame_equal(a,b);self.assertEqual(a.iloc[0].signal_ms,t+2*v.MIN);self.assertTrue(np.isnan(a.iloc[0].volume_ratio))
     def test_reconcile(self):
         b=minute([(100,101,99,100)]*30);r=pd.DataFrame([[30*v.MIN,100,101,99,100,300,30000]],columns=v.v1.COLS);self.assertEqual(v.reconcile_30m(b,r)['matched'],1);r.loc[0,'high']=103;self.assertEqual(v.reconcile_30m(b,r)['mismatch'],1)
+
+class ReconciliationV331(unittest.TestCase):
+    def pair(self,actual=.02629,parent=.02630):
+        b=minute([(actual,.027,.024,.026)]*30)
+        r=pd.DataFrame([[30*v.MIN,parent,.027,.024,.026,300,30000]],columns=v.v1.COLS)
+        return b,r
+    def test_floki_reported_values(self):
+        for a,p in [(.02629,.02630),(.02426,.02425),(.02418,.02417)]:
+            b,r=self.pair(a,p);rec=v.reconcile_30m(b,r)
+            self.assertEqual((rec['matched'],rec['mismatch'],rec['accepted_open_only'],rec['blocking_mismatch']),(0,1,1,0))
+            self.assertEqual(rec['details'][0]['fields'],['open']);self.assertEqual(rec['details'][0]['values']['open'],{'minute':a,'parent':p})
+            v.require_reconciliation('FLOKI',True,rec);self.assertEqual(b.open.iloc[0],a)
+    def test_large_open_blocked(self):
+        b,r=self.pair(.026,.0263);rec=v.reconcile_30m(b,r)
+        self.assertEqual(rec['blocking_mismatch'],1)
+        with self.assertRaises(ValueError):v.require_reconciliation('S',True,rec)
+    def test_non_open_blocked(self):
+        for c,delta in [('high',.001),('low',-.001),('close',.0001),('quote_volume',100)]:
+            b,r=self.pair();r.loc[0,c]+=delta;rec=v.reconcile_30m(b,r)
+            self.assertEqual(rec['accepted_open_only'],0);self.assertEqual(rec['blocking_mismatch'],1);self.assertIn(c,rec['details'][0]['fields'])
+    def test_missing_boundary_and_interior_blocked(self):
+        b,r=self.pair()
+        for ix in (0,14,29):
+            full,rec=v.audit_minute_shard(b.drop(index=ix),r,0,30*v.MIN)
+            self.assertFalse(full);self.assertEqual(rec['missing_groups'],1)
+            with self.assertRaises(ValueError):v.require_reconciliation('S',full,rec)
+    def test_parent_overlap_and_extra_post(self):
+        b,r=self.pair();extra=b.copy();extra.close_ms+=30*v.MIN
+        full,rec=v.audit_minute_shard(pd.concat([b,extra]),r,0,60*v.MIN)
+        self.assertTrue(full);self.assertEqual(rec['expected_groups'],1);self.assertEqual(rec['missing_groups'],0)
+    def test_migrate_only_exact_legacy_plan(self):
+        with tempfile.TemporaryDirectory() as d:
+            pp=Path(d)/'plan.json';old={'runner_sha256':v.LEGACY_RUNNER_SHA256,'parent':'A','symbols':['S']};new=dict(old,runner_sha256='NEW',reconciliation_policy=v.RECON_POLICY)
+            v.v32.write_json(pp,old)
+            with self.assertRaises(ValueError):v.upgrade_plan(pp,new,False)
+            with self.assertRaises(ValueError):v.upgrade_plan(pp,dict(new,parent='B'),True)
+            v.upgrade_plan(pp,new,True);self.assertEqual(json.loads(pp.read_text()),new);self.assertEqual(json.loads(pp.with_name('plan_v33_original.json').read_text()),old)
+            v.upgrade_plan(pp,new,False)
+    def test_prepare_resume_revalidates_without_redownload(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)/'parent';root.mkdir();out=Path(d)/'out';out.mkdir();folder=out/'minutes';folder.mkdir()
+            start=v.v32.DAY;end=start+v.v1.STEP;lo=0;hi=end+2940*v.MIN
+            b=minute([(100,101,99,100)]*(hi//v.MIN));ref=pd.DataFrame([[t,100,101,99,100,300,30000] for t in range(v.v1.STEP,hi+1,v.v1.STEP)],columns=v.v1.COLS)
+            manifest=dict(symbols=['AUSDT','BUSDT'],plan=dict(start_ms=start,end_ms=end));(root/'summary.json').write_text('{}')
+            args=SimpleNamespace(run=str(root),out=str(out),max_new=1,early=False,rules=['NEW_A'],symbols=None,input_dir=None,upgrade_checkpoint=True)
+            plan=dict(version=v.VERSION,parent=str(root.resolve()),parent_sha256=v.v32.hashfile(root/'summary.json'),runner_sha256=v.LEGACY_RUNNER_SHA256,rules=['NEW_A'],symbols=manifest['symbols'],start_ms=start,end_ms=end,lo_ms=lo,hi_ms=hi,early=False,input_dir=None)
+            v.v32.write_json(out/'plan.json',plan);path=folder/'AUSDT_1m.csv.gz';b.to_csv(path,index=False);hash0=v.v32.hashfile(path)
+            v.v32.write_json(folder/'AUSDT.json',dict(symbol='AUSDT',bars=len(b),full=True,reconciliation={'matched':len(ref),'mismatch':0},hashes={path.name:hash0}))
+            events=pd.DataFrame({'symbol':['AUSDT','BUSDT']});b2=b.copy();b2.loc[0,'open']=100.04
+            with patch.object(v,'parent',return_value=(manifest,events)),patch.object(v,'cohorts',return_value={'NEW_A':events}),patch.object(v,'checked',return_value=ref),patch.object(v,'load_minute',return_value=b2) as download:
+                v.prepare(args);download.assert_called_once_with('BUSDT',lo,hi,None)
+            m=json.loads((out/'summary.json').read_text());self.assertEqual(m['phase'],'COMPLETE');self.assertEqual(v.v32.hashfile(path),hash0);self.assertEqual(m['records'][1]['reconciliation']['accepted_open_only'],1);self.assertIn('legacy_reconciliation',m['records'][0]);self.assertTrue((out/'plan_v33_original.json').exists())
 
 if __name__=='__main__':unittest.main()

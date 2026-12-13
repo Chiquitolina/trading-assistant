@@ -15,6 +15,10 @@ from engine.live.data import quant_features_lux_horizontal_v31 as v31
 from engine.live.data import quant_features_lux_horizontal_v32 as v32
 
 VERSION = 'UQ_LUX_HORIZONTAL_V33'
+# Keep manifest kind/version compatible with existing SCREEN and dashboard.
+RECON_POLICY = 'V331_OPEN_ONLY_MAX_5BPS'
+MAX_OPEN_DIFF_BPS = 5.0
+LEGACY_RUNNER_SHA256 = 'c23b5c80e995cd553d4ccda5e8c040865da203d44fe2c207d7c00a1382f8a98b'
 MIN = 60000
 HORIZONS = (1,3,5,10,15,20,30,45,60,90,120,240,480,720,1440,2880)
 GRID = np.arange(1,21,dtype=float)/4
@@ -126,16 +130,64 @@ def load_minute(s,lo,hi,local):
     raise FileNotFoundError('Missing canonical 1m '+s)
 
 
-def reconcile_30m(b,ref):
-    """Check complete 30-minute groups vs immutable parent. Gaps not filled."""
-    if b.empty:return dict(groups=0,matched=0,mismatch=0,missing_groups=0)
-    x=b.copy();x['t']=((x.close_ms-1)//v1.STEP+1)*v1.STEP
+def reconcile_30m(b,ref,lo=None,hi=None):
+    """Keep exact old OHLC/quote-volume tolerances; separately classify OPEN only.
+    The 5bps cap is a declared engineering guard, not a verified exchange tick size.
+    No prices are altered. Missing groups and any other mismatch remain blocking.
+    The parent's 48h POST is shorter than prepare's 49h; compare actual overlap.
+    """
+    r=ref.set_index('close_ms').sort_index()
+    if lo is None:lo=int(b.close_ms.min())-MIN if len(b) else int(r.index.min())-v1.STEP
+    if hi is None:hi=int(b.close_ms.max()) if len(b) else int(r.index.max())
+    # Expected fully enclosed parent groups, including missing boundary minutes.
+    expected=r[(r.index-v1.STEP>=lo)&(r.index<=hi)]
+    x=b.sort_values('close_ms').copy();x['t']=((x.close_ms-1)//v1.STEP+1)*v1.STEP
     z=x.groupby('t').agg(n=('close_ms','size'),open=('open','first'),high=('high','max'),low=('low','min'),close=('close','last'),quote_volume=('quote_volume','sum'))
-    z=z[z.n==30];r=ref.set_index('close_ms');y=z.join(r[['open','high','low','close','quote_volume']],how='inner',rsuffix='_ref');ok=np.ones(len(y),dtype=bool)
-    for c in ('open','high','low','close'):ok &= np.isclose(y[c],y[c+'_ref'],rtol=1e-8,atol=1e-12)
-    ok &= np.isclose(y.quote_volume,y.quote_volume_ref,rtol=1e-5,atol=1e-5)
-    expected=int(((r.index>b.close_ms.min()-MIN)&(r.index<=b.close_ms.max())).sum())
-    return dict(groups=len(y),matched=int(ok.sum()),mismatch=int((~ok).sum()),missing_groups=max(0,expected-len(y)))
+    cols=['open','high','low','close','quote_volume']
+    y=z[z.n==30].join(expected[cols],how='inner',rsuffix='_ref')
+    checks=pd.DataFrame(index=y.index)
+    for c in cols:
+        rt,at=(1e-5,1e-5) if c=='quote_volume' else (1e-8,1e-12)
+        checks[c]=np.isclose(y[c],y[c+'_ref'],rtol=rt,atol=at)
+    exact=checks.all(axis=1);details=[];accepted=0;blocking=0
+    for t in y.index[~exact]:
+        row=y.loc[t];bad=[c for c in cols if not bool(checks.loc[t,c])]
+        diff_bps=float(10000*(row.open/row.open_ref-1))
+        allow=(bad==['open'] and abs(diff_bps)<=MAX_OPEN_DIFF_BPS+1e-9)
+        if allow:accepted+=1
+        else:blocking+=1
+        details.append(dict(close_ms=int(t),status='OPEN_MISMATCH_ACCEPTED' if allow else 'BLOCKING_MISMATCH',fields=bad,open_diff_bps=diff_bps,values={c:dict(minute=float(row[c]),parent=float(row[c+'_ref'])) for c in bad}))
+    missing=sorted(set(map(int,expected.index))-set(map(int,y.index)))
+    return dict(policy=RECON_POLICY,groups=len(y),matched=int(exact.sum()),mismatch=int((~exact).sum()),accepted_open_only=accepted,blocking_mismatch=blocking,missing_groups=len(missing),missing_group_close_ms=missing,expected_groups=len(expected),details=details)
+
+
+def audit_minute_shard(b,ref,lo,hi):
+    full=bool(len(b)==(hi-lo)//MIN and len(b)>0 and int(b.close_ms.iloc[0])==lo+MIN and int(b.close_ms.iloc[-1])==hi and b.close_ms.diff().iloc[1:].eq(MIN).all())
+    rec=reconcile_30m(b,ref,lo,hi)
+    return full,rec
+
+
+def require_reconciliation(s,full,rec):
+    if not full or rec['blocking_mismatch'] or rec['missing_groups'] or not rec['groups']:
+        raise ValueError(f'1m coverage/reconciliation blocked {s}: full={full}, {rec}')
+
+
+def upgrade_plan(pp,plan,requested):
+    """Explicit migration of unfinished, exact original V33 plan only.
+    A different symbol list, parent, range, input source, or unknown runner is refused.
+    Actual old minute shards are re-audited in prepare, never trusted by migration alone.
+    """
+    old=json.loads(pp.read_text())
+    if old==plan:return
+    expected={k:v for k,v in plan.items() if k!='reconciliation_policy'}
+    expected['runner_sha256']=LEGACY_RUNNER_SHA256
+    if not requested or old!=expected:
+        raise ValueError('Different plan; use another directory (or --upgrade-checkpoint for original V3.3 plan only)')
+    backup=pp.with_name('plan_v33_original.json')
+    if backup.exists():
+        if json.loads(backup.read_text())!=old:raise ValueError('Legacy plan backup mismatch')
+    else:v32.write_json(backup,old)
+    v32.write_json(pp,plan)
 
 
 def early_events(s,b30,b1,start,end):
@@ -182,28 +234,43 @@ def prepare(a):
     # Entire test window plus 1 day pre for chart / checks and 48h+1h post for retest.
     lo=start-v32.DAY;hi=end+(2880+60)*MIN
     if hi>int(time.time()*1000)//MIN*MIN:raise ValueError('Full POST through 49h not yet available')
-    plan=dict(version=VERSION,parent=str(root.resolve()),parent_sha256=v32.hashfile(root/'summary.json'),runner_sha256=v32.hashfile(__file__),rules=sorted(set(a.rules)),symbols=syms,start_ms=start,end_ms=end,lo_ms=lo,hi_ms=hi,early=a.early,input_dir=str(Path(a.input_dir).resolve()) if a.input_dir else None)
+    plan=dict(version=VERSION,parent=str(root.resolve()),parent_sha256=v32.hashfile(root/'summary.json'),runner_sha256=v32.hashfile(__file__),reconciliation_policy=RECON_POLICY,rules=sorted(set(a.rules)),symbols=syms,start_ms=start,end_ms=end,lo_ms=lo,hi_ms=hi,early=a.early,input_dir=str(Path(a.input_dir).resolve()) if a.input_dir else None)
     pp=out/'plan.json'
-    if pp.exists() and json.loads(pp.read_text())!=plan:raise ValueError('Different plan; use another directory')
     if (out/'summary.json').exists():raise ValueError('Finalized run immutable')
-    v32.write_json(pp,plan);folder=out/'minutes';folder.mkdir(exist_ok=True);records=[];new=0
+    if pp.exists():upgrade_plan(pp,plan,getattr(a,'upgrade_checkpoint',False))
+    else:v32.write_json(pp,plan)
+    folder=out/'minutes';folder.mkdir(exist_ok=True);records=[];new=0
     for s in syms:
         marker=folder/f'{s}.json';path=folder/f'{s}_1m.csv.gz';early=folder/f'{s}_early.csv.gz'
         if marker.exists():
             r=json.loads(marker.read_text());
             for n,h in r['hashes'].items():
                 if v32.hashfile(folder/n)!=h:raise ValueError('Minute shard hash mismatch '+n)
+            if r.get('symbol')!=s or path.name not in r['hashes']:raise ValueError('Invalid checkpoint identity '+s)
+            # Revalidate every reused minute shard against the immutable 30m parent.
+            b=validate_minute(pd.read_csv(path,float_precision="round_trip"));ref=v1.validate(checked(root,m,f'{s}_bars.csv.gz'))
+            full,rec=audit_minute_shard(b,ref,lo,hi)
+            require_reconciliation(s,full,rec)
+            if r.get('reconciliation',{}).get('policy')!=RECON_POLICY:
+                r['legacy_reconciliation']=r['reconciliation']
+                r.update(reconciliation=rec,full=full,bars=len(b),expected=(hi-lo)//MIN)
+                v32.write_json(marker,r)
+                print('V331 REVALIDATED CHECKPOINT',s,len(b),flush=True)
+            elif r['reconciliation']!=rec or r.get('full')!=full or r.get('bars')!=len(b):raise ValueError('Checkpoint audit mismatch '+s)
             records.append(r);continue
         if a.max_new and new>=a.max_new:continue
         new+=1
         try:b=load_minute(s,lo,hi,a.input_dir)
         except v32.PauseDownload as exc:print('DOWNLOAD PAUSED',s,exc,flush=True);break
-        ref=v1.validate(checked(root,m,f'{s}_bars.csv.gz'));rec=reconcile_30m(b,ref)
-        if rec['mismatch']:raise ValueError(f'1m vs parent 30m mismatch {s}: {rec}')
+        ref=v1.validate(checked(root,m,f'{s}_bars.csv.gz'));full,rec=audit_minute_shard(b,ref,lo,hi)
+        # Keep the diagnostics even when a symbol is blocked; no validated marker.
+        audit=out/'reconciliation';audit.mkdir(exist_ok=True)
+        v32.write_json(audit/f'{s}.json',dict(symbol=s,full=full,bars=len(b),reconciliation=rec))
+        require_reconciliation(s,full,rec)
         b.to_csv(path,index=False);hashes={path.name:v32.hashfile(path)}
         if a.early:
             early_events(s,ref,b,start,end).to_csv(early,index=False);hashes[early.name]=v32.hashfile(early)
-        r=dict(symbol=s,bars=len(b),expected=(hi-lo)//MIN,full=bool(len(b)==(hi-lo)//MIN and (len(b)==0 or (int(b.close_ms.iloc[0])==lo+MIN and int(b.close_ms.iloc[-1])==hi))),reconciliation=rec,hashes=hashes);v32.write_json(marker,r);records.append(r);print('V33 MINUTES',s,len(b),rec,flush=True)
+        r=dict(symbol=s,bars=len(b),expected=(hi-lo)//MIN,full=full,reconciliation=rec,hashes=hashes);v32.write_json(marker,r);records.append(r);print('V33 MINUTES',s,len(b),{k:rec[k] for k in ('groups','matched','accepted_open_only','blocking_mismatch','missing_groups')},flush=True)
     v32.write_json(out/'coverage.json',{'requested':len(syms),'records':records})
     if len(records)!=len(syms):print('CHECKPOINT',len(records),'/',len(syms),flush=True);return
     v32.write_json(out/'summary.json',dict(version=VERSION,kind='MINUTES',phase='COMPLETE',plan=plan,records=records));print('V33 MINUTES COMPLETE',len(records),flush=True)
@@ -308,9 +375,10 @@ def evaluate(a):
     if not (0<=ti<20 and 0<=si<20 and GRID[ti]==a.tp and GRID[si]==a.sl):raise ValueError('TP/SL grid 0.25 to 5')
     out=Path(a.out);out.mkdir(parents=True,exist_ok=False);sums={h:np.zeros((20,20)) for h in hs};pos={h:np.zeros((20,20),dtype=int) for h in hs};amb={h:np.zeros((20,20),dtype=int) for h in hs};counts={h:0 for h in hs};entry_rows=[];trade_rows=[];rmap={r['symbol']:r for r in pm['records']};fee=float(m['fee_bps']);slip=float(m['slip_bps']);gridtrades={h:[] for h in (hs if a.all_portfolio_horizons else [a.portfolio_horizon])}
     for s,g in q.groupby('symbol',sort=True):
+        mismatch_opens=sorted(int(d['close_ms'])-v1.STEP for d in rmap[s].get('reconciliation',{}).get('details',[]) if d['status']=='OPEN_MISMATCH_ACCEPTED')
         n=s+'_1m.csv.gz';path=prep/'minutes'/n
         if v32.hashfile(path)!=rmap[s]['hashes'][n]:raise ValueError('Minute hash mismatch '+s)
-        b=validate_minute(pd.read_csv(path));en=entries(g,b,a.mode);entry_rows.append(en)
+        b=validate_minute(pd.read_csv(path,float_precision="round_trip"));en=entries(g,b,a.mode);entry_rows.append(en)
         for r in en[en.status=='OK'].itertuples(index=False):
             p=path_record(b,int(r.entry_ms),max(hs))
             for h in hs:
@@ -320,7 +388,7 @@ def evaluate(a):
                 base=dict(event_id=r.event_id,symbol=s,signal_ms=r.signal_ms,entry_ms=int(r.entry_ms),priority=r.priority)
                 if a.portfolio_grid and h in gridtrades:gridtrades[h].append((base,net.copy(),dur.copy()))
                 if h==a.portfolio_horizon:
-                    trade_rows.append(dict(base,exit_ms=int(r.entry_ms+dur[ti,si]*MIN),entry_price=p['entry'],exit_price=float(raw[ti,si]),net_pct=float(net[ti,si]),reason=str(reason[ti,si]),ambiguous=bool(ab[ti,si])))
+                    trade_rows.append(dict(base,exit_ms=int(r.entry_ms+dur[ti,si]*MIN),entry_price=p['entry'],exit_price=float(raw[ti,si]),net_pct=float(net[ti,si]),reason=str(reason[ti,si]),ambiguous=bool(ab[ti,si]),open_mismatch_at_entry=int(r.entry_ms) in mismatch_opens,open_mismatch_in_path=any(int(r.entry_ms)<=t<int(r.entry_ms+dur[ti,si]*MIN) for t in mismatch_opens)))
         print('V33 EVAL',s,len(g),flush=True)
     rows=[]
     for h in hs:
@@ -336,7 +404,7 @@ def evaluate(a):
         en=en.merge(ctx,on='context_asof_ms',how='left',validate='many_to_one')
     en.to_csv(out/'entries.csv.gz',index=False)
     if (en.status=='MISSING_MINUTES').any() or counts[a.portfolio_horizon]!=int((en.status=='OK').sum()):raise ValueError('Incomplete trade path; no portfolio')
-    cols=['event_id','symbol','signal_ms','entry_ms','priority','exit_ms','entry_price','exit_price','net_pct','reason','ambiguous'];tr=pd.DataFrame(trade_rows,columns=cols);tr.to_csv(out/'trades.csv.gz',index=False)
+    cols=['event_id','symbol','signal_ms','entry_ms','priority','exit_ms','entry_price','exit_price','net_pct','reason','ambiguous','open_mismatch_at_entry','open_mismatch_in_path'];tr=pd.DataFrame(trade_rows,columns=cols);tr.to_csv(out/'trades.csv.gz',index=False)
     pf=[];taken=[];led=[]
     for slots in range(1,11):
         z,x,y=portfolio(tr,slots,a.capital);pf.append(z);taken.append(x.assign(slots=slots));led.append(y.assign(slots=slots))
@@ -351,13 +419,13 @@ def evaluate(a):
                     z=pd.DataFrame([dict(base,exit_ms=int(base['entry_ms']+du[i,j]*MIN),net_pct=float(ne[i,j])) for base,ne,du in items],columns=['event_id','symbol','signal_ms','entry_ms','priority','exit_ms','net_pct'])
                     for slots in range(1,11):p,_,_=portfolio(z,slots,a.capital);res.append(dict(p,tp_pct=tp,sl_pct=sl,horizon_min=h))
         pd.DataFrame(res).to_csv(out/'portfolio_grid.csv',index=False);files.append('portfolio_grid.csv')
-    v32.write_json(out/'summary.json',dict(version=VERSION,kind='EVALUATION',phase='COMPLETE',prepared=str(prep.resolve()),prepared_sha256=v32.hashfile(prep/'summary.json'),parent=str(root.resolve()),parent_sha256=pl['parent_sha256'],rule=a.rule,mode=a.mode,context_screen=str(Path(a.context_screen).resolve()) if a.context_screen else None,population=a.population,cooldown=a.cooldown,selected=len(q),horizons=hs,portfolio_horizon=a.portfolio_horizon,tp=a.tp,sl=a.sl,capital=a.capital,fee_bps=fee,slip_bps=slip,symbols=pl['symbols'],entry_status=en.status.value_counts().to_dict(),hashes={n:v32.hashfile(out/n) for n in files}));print('V33 EVALUATION COMPLETE',len(q),counts,flush=True)
+    v32.write_json(out/'summary.json',dict(version=VERSION,kind='EVALUATION',phase='COMPLETE',prepared=str(prep.resolve()),prepared_sha256=v32.hashfile(prep/'summary.json'),parent=str(root.resolve()),parent_sha256=pl['parent_sha256'],rule=a.rule,mode=a.mode,context_screen=str(Path(a.context_screen).resolve()) if a.context_screen else None,population=a.population,cooldown=a.cooldown,selected=len(q),horizons=hs,portfolio_horizon=a.portfolio_horizon,tp=a.tp,sl=a.sl,capital=a.capital,fee_bps=fee,slip_bps=slip,symbols=pl['symbols'],entry_status=en.status.value_counts().to_dict(),reconciliation_policy=pl.get('reconciliation_policy','LEGACY_STRICT'),open_mismatch_entry_trades=int(tr.open_mismatch_at_entry.sum()),open_mismatch_path_trades=int(tr.open_mismatch_in_path.sum()),hashes={n:v32.hashfile(out/n) for n in files}));print('V33 EVALUATION COMPLETE',len(q),counts,flush=True)
 
 
 def main():
     p=argparse.ArgumentParser();sub=p.add_subparsers(dest='cmd',required=True)
     s=sub.add_parser('screen');s.add_argument('--run',required=True);s.add_argument('--out',required=True)
-    r=sub.add_parser('prepare');r.add_argument('--run',required=True);r.add_argument('--out',required=True);r.add_argument('--rules',nargs='+',choices=RULES,default=list(NEW));r.add_argument('--symbols');r.add_argument('--input-dir');r.add_argument('--max-new',type=int,default=0);r.add_argument('--early',action='store_true')
+    r=sub.add_parser('prepare');r.add_argument('--run',required=True);r.add_argument('--out',required=True);r.add_argument('--rules',nargs='+',choices=RULES,default=list(NEW));r.add_argument('--symbols');r.add_argument('--input-dir');r.add_argument('--max-new',type=int,default=0);r.add_argument('--early',action='store_true');r.add_argument('--upgrade-checkpoint',action='store_true')
     x=sub.add_parser('evaluate');x.add_argument('--prepared',required=True);x.add_argument('--out',required=True);x.add_argument('--rule',choices=RULES+('EARLY_INDEPENDENT',),default='NEW_C');x.add_argument('--mode',choices=('CONFIRM','RETEST','EARLY'),default='CONFIRM');x.add_argument('--population',choices=('ALL','UNSEEN_SYMBOLS'),default='UNSEEN_SYMBOLS');x.add_argument('--cooldown',type=int,choices=(-1,0,60,120,240),default=120);x.add_argument('--horizons',type=int,nargs='+',choices=HORIZONS,default=list(HORIZONS));x.add_argument('--portfolio-horizon',type=int,choices=HORIZONS,default=60);x.add_argument('--tp',type=float,default=5);x.add_argument('--sl',type=float,default=3.5);x.add_argument('--capital',type=float,default=10000);x.add_argument('--portfolio-grid',action='store_true');x.add_argument('--all-portfolio-horizons',action='store_true');x.add_argument('--context-screen')
     a=p.parse_args()
     if a.cmd=='screen':screen(a.run,a.out)
