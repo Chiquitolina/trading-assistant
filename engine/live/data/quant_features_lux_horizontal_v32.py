@@ -31,7 +31,12 @@ def write_json(p,obj):
 def universe(path,override=None):
     xs=override.split(',') if override else Path(path).read_text().splitlines()
     xs=[x.strip().upper() for x in xs if x.strip()]
-    if not xs or len(set(xs))!=len(xs) or any(not re.fullmatch(r'[A-Z0-9]+USDT',x) for x in xs):raise ValueError('Invalid universe')
+    # Binance's frozen universe also contains Han-character contract names.
+    # Keep the exact names; reject separators, punctuation and duplicate symbols.
+    invalid=[x for x in xs if not re.fullmatch(r'[A-Z0-9\u3400-\u4DBF\u4E00-\u9FFF]+USDT',x)]
+    if not xs:raise ValueError('Invalid universe: empty')
+    if invalid:raise ValueError(f'Invalid universe: unsupported symbols {invalid!r}')
+    if len(set(xs))!=len(xs):raise ValueError('Invalid universe: duplicate symbols')
     return sorted(xs)
 
 def load_bars(s,start,end,local=None):

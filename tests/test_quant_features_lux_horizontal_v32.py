@@ -8,6 +8,24 @@ class Wide(unittest.TestCase):
     def test_universe(self):
         self.assertEqual(w.universe(None,'BTCUSDT,ETHUSDT'),['BTCUSDT','ETHUSDT'])
         with self.assertRaises(ValueError):w.universe(None,'BTCUSDT,BTCUSDT')
+    def test_unicode_universe_file(self):
+        with tempfile.TemporaryDirectory() as td:
+            p=Path(td)/'symbols.txt';p.write_text('BTCUSDT\n币安人生USDT\n我踏马来了USDT\n',encoding='utf-8')
+            self.assertEqual(w.universe(p),['BTCUSDT','币安人生USDT','我踏马来了USDT'])
+            self.assertEqual(w.universe(None,'我踏马来了USDT,币安人生USDT'),['币安人生USDT','我踏马来了USDT'])
+    def test_universe_rejects_unsafe_symbols(self):
+        for bad in ('../BTCUSDT','A/BUSDT','A\\BUSDT','BTC USDT','BTCUSDC','USDT','BTCUSDT,btcUSDT','A?USDT'):
+            with self.subTest(bad=bad),self.assertRaises(ValueError):w.universe(None,bad)
+    def test_unicode_request_encoding(self):
+        from urllib.parse import urlsplit,parse_qs
+        from io import BytesIO
+        import json
+        for symbol in ('币安人生USDT','我踏马来了USDT'):
+            row=[0,'1','2','1','2','3',w.v1.STEP-1,'6']
+            with patch.object(w.v1,'urlopen',return_value=BytesIO(json.dumps([row]).encode())) as request,patch.object(w.v1.time,'sleep'):
+                b=w.v1.download(symbol,0,w.v1.STEP)
+                url=request.call_args.args[0].full_url
+                self.assertTrue(url.isascii());self.assertEqual(parse_qs(urlsplit(url).query)['symbol'],[symbol]);self.assertEqual(len(b),1)
     def test_coverage(self):
         b=pd.DataFrame({'close_ms':[w.v1.STEP,2*w.v1.STEP,3*w.v1.STEP]})
         self.assertTrue(w.coverage(b,0,3*w.v1.STEP)['full'])
