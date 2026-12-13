@@ -18,6 +18,7 @@ VERSION = 'UQ_LUX_HORIZONTAL_V33'
 # Keep manifest kind/version compatible with existing SCREEN and dashboard.
 RECON_POLICY = 'V332_OPEN_ONLY_AUDITED'
 OPEN_REVIEW_BPS = 5.0  # Diagnostic only; never a signal filter.
+V332_RUNNER_SHA256 = 'f377fefccc8b2f3c4188ace448975bd67a0c67eec075419a7b5d53d2a1a33220'
 V331_POLICY = 'V331_OPEN_ONLY_MAX_5BPS'
 V331_RUNNER_SHA256 = '9e78894f34063f602a59bc564a9a81288f46702ba7308e9f3b11fa16dadf6b6a'
 LEGACY_RUNNER_SHA256 = 'c23b5c80e995cd553d4ccda5e8c040865da203d44fe2c207d7c00a1382f8a98b'
@@ -180,15 +181,16 @@ def require_reconciliation(s,full,rec):
 
 
 def upgrade_plan(pp,plan,requested):
-    """Explicitly migrate only identical unfinished V33/V331 plans with known hashes."""
+    """Explicitly migrate only identical unfinished V33/V331/V332 plans with known hashes."""
     old=json.loads(pp.read_text())
     if old==plan:return
     original={k:v for k,v in plan.items() if k!='reconciliation_policy'}
     original['runner_sha256']=LEGACY_RUNNER_SHA256
     previous=dict(plan,runner_sha256=V331_RUNNER_SHA256,reconciliation_policy=V331_POLICY)
-    if not requested or old not in (original,previous):
-        raise ValueError('Different plan; use another directory (or --upgrade-checkpoint for exact V33/V331 plan)')
-    backup=pp.with_name('plan_v33_original.json' if old==original else 'plan_v331_original.json')
+    previous332=dict(plan,runner_sha256=V332_RUNNER_SHA256)
+    if not requested or old not in (original,previous,previous332):
+        raise ValueError('Different plan; use another directory (or --upgrade-checkpoint for exact V33/V331/V332 plan)')
+    backup=pp.with_name('plan_v33_original.json' if old==original else 'plan_v331_original.json' if old==previous else 'plan_v332_original.json')
     if backup.exists():
         if json.loads(backup.read_text())!=old:raise ValueError('Legacy plan backup mismatch')
     else:v32.write_json(backup,old)
@@ -244,7 +246,8 @@ def prepare(a):
     if (out/'summary.json').exists():raise ValueError('Finalized run immutable')
     if pp.exists():upgrade_plan(pp,plan,getattr(a,'upgrade_checkpoint',False))
     else:v32.write_json(pp,plan)
-    folder=out/'minutes';folder.mkdir(exist_ok=True);records=[];new=0
+    folder=out/'minutes';folder.mkdir(exist_ok=True);records=[];blocked=[];new=0
+    quarantine=out/'quarantine';quarantine.mkdir(exist_ok=True)
     for s in syms:
         marker=folder/f'{s}.json';path=folder/f'{s}_1m.csv.gz';early=folder/f'{s}_early.csv.gz'
         if marker.exists():
@@ -265,6 +268,15 @@ def prepare(a):
                 print('V332 REVALIDATED CHECKPOINT',s,len(b),flush=True)
             elif r['reconciliation']!=rec or r.get('full')!=full or r.get('bars')!=len(b):raise ValueError('Checkpoint audit mismatch '+s)
             records.append(r);continue
+        qm=quarantine/f'{s}.json';qp=quarantine/f'{s}_1m.csv.gz'
+        if qm.exists():
+            qr=json.loads(qm.read_text())
+            if qr.get('symbol')!=s or qr.get('status')!='QUARANTINED' or v32.hashfile(qp)!=qr.get('sha256'):
+                raise ValueError('Quarantine identity/hash mismatch '+s)
+            b=validate_minute(pd.read_csv(qp,float_precision='round_trip'))
+            ref=v1.validate(checked(root,m,f'{s}_bars.csv.gz'));full,rec=audit_minute_shard(b,ref,lo,hi)
+            if qr.get('reconciliation')!=rec or qr.get('full')!=full or qr.get('bars')!=len(b):raise ValueError('Quarantine audit mismatch '+s)
+            blocked.append(qr);print('V333 QUARANTINE REUSED',s,flush=True);continue
         if a.max_new and new>=a.max_new:continue
         new+=1
         try:b=load_minute(s,lo,hi,a.input_dir)
@@ -273,14 +285,25 @@ def prepare(a):
         # Keep the diagnostics even when a symbol is blocked; no validated marker.
         audit=out/'reconciliation';audit.mkdir(exist_ok=True)
         v32.write_json(audit/f'{s}.json',dict(symbol=s,full=full,bars=len(b),reconciliation=rec))
+        if not full or rec['blocking_mismatch'] or rec['missing_groups'] or not rec['groups']:
+            # Preserve raw observations separately; never issue a validated marker.
+            b.to_csv(qp,index=False)
+            qr=dict(symbol=s,status='QUARANTINED',full=full,bars=len(b),expected=(hi-lo)//MIN,reconciliation=rec,sha256=v32.hashfile(qp))
+            v32.write_json(qm,qr);blocked.append(qr)
+            print('V333 QUARANTINED',s,'blocking',rec['blocking_mismatch'],'missing',rec['missing_groups'],'full',full,flush=True)
+            continue
         require_reconciliation(s,full,rec)
         b.to_csv(path,index=False);hashes={path.name:v32.hashfile(path)}
         if a.early:
             early_events(s,ref,b,start,end).to_csv(early,index=False);hashes[early.name]=v32.hashfile(early)
         r=dict(symbol=s,bars=len(b),expected=(hi-lo)//MIN,full=full,reconciliation=rec,hashes=hashes);v32.write_json(marker,r);records.append(r);print('V33 MINUTES',s,len(b),{k:rec[k] for k in ('groups','matched','accepted_open_only','open_only_over_5bps','max_abs_accepted_open_bps','blocking_mismatch','missing_groups')},flush=True)
     audit_totals=dict(accepted_open_only=sum(r['reconciliation']['accepted_open_only'] for r in records),open_only_over_5bps=sum(r['reconciliation']['open_only_over_5bps'] for r in records),max_abs_accepted_open_bps=max((r['reconciliation']['max_abs_accepted_open_bps'] for r in records),default=0.0))
-    v32.write_json(out/'coverage.json',{'requested':len(syms),'records':records,'open_audit_totals':audit_totals})
-    if len(records)!=len(syms):print('CHECKPOINT',len(records),'/',len(syms),flush=True);return
+    pending=sorted(set(syms)-{r['symbol'] for r in records}- {r['symbol'] for r in blocked})
+    v32.write_json(out/'coverage.json',{'requested':len(syms),'records':records,'quarantined':blocked,'pending':pending,'open_audit_totals':audit_totals,'phase':'COMPLETE' if len(records)==len(syms) else 'BLOCKED' if not pending else 'CHECKPOINT'})
+    if len(records)!=len(syms):
+        print('V333 COVERAGE',len(records),'validated',len(blocked),'quarantined',len(pending),'pending','/',len(syms),flush=True)
+        if not pending:print('V333 AUDIT COMPLETE; MINUTES NOT COMPLETE; NO PORTFOLIO',flush=True)
+        return
     v32.write_json(out/'summary.json',dict(version=VERSION,kind='MINUTES',phase='COMPLETE',plan=plan,records=records,open_audit_totals=audit_totals));print('V33 MINUTES COMPLETE',len(records),flush=True)
 
 

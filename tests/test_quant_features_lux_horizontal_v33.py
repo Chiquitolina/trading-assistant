@@ -133,4 +133,34 @@ class ReconciliationV331(unittest.TestCase):
                 v.prepare(args);download.assert_called_once_with('BUSDT',lo,hi,None)
             m=json.loads((out/'summary.json').read_text());self.assertEqual(m['phase'],'COMPLETE');self.assertEqual(v.v32.hashfile(path),hash0);self.assertEqual(m['records'][1]['reconciliation']['accepted_open_only'],1);self.assertIn('legacy_reconciliation',m['records'][0]);self.assertTrue((out/'plan_v33_original.json').exists())
 
+class QuarantineV333(unittest.TestCase):
+    def test_arkm_high_low_remain_blocking(self):
+        b=minute([(.1013,.1013,.1005,.1010)]*30+[(.1007,.1015,.1007,.1010)]*30)
+        r=pd.DataFrame([[v.v1.STEP,.1012,.1012,.1005,.1010,300,30000],[2*v.v1.STEP,.1008,.1015,.1008,.1010,300,30000]],columns=v.v1.COLS)
+        rec=v.reconcile_30m(b,r)
+        self.assertEqual(rec['blocking_mismatch'],2)
+        self.assertEqual([x['fields'] for x in rec['details']],[['open','high'],['open','low']])
+    def test_v332_plan_migration(self):
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d)/'plan.json';old=dict(runner_sha256=v.V332_RUNNER_SHA256,reconciliation_policy=v.RECON_POLICY,parent='A',symbols=['S']);new=dict(old,runner_sha256='NEW')
+            v.v32.write_json(p,old)
+            with self.assertRaises(ValueError):v.upgrade_plan(p,new,False)
+            with self.assertRaises(ValueError):v.upgrade_plan(p,dict(new,symbols=['X']),True)
+            v.upgrade_plan(p,new,True);self.assertEqual(json.loads(p.with_name('plan_v332_original.json').read_text()),old)
+    def test_quarantine_continues_and_resumes_without_portfolio(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)/'parent';root.mkdir();out=Path(d)/'out';start=v.v32.DAY;end=start+v.v1.STEP;lo=0;hi=end+2940*v.MIN
+            b=minute([(100,101,99,100)]*(hi//v.MIN));ref=pd.DataFrame([[t,100,101,99,100,300,30000] for t in range(v.v1.STEP,hi+1,v.v1.STEP)],columns=v.v1.COLS)
+            bad=b.copy();bad.loc[0,'high']=102
+            manifest=dict(symbols=['AUSDT','BUSDT','CUSDT'],plan=dict(start_ms=start,end_ms=end));(root/'summary.json').write_text('{}')
+            args=SimpleNamespace(run=str(root),out=str(out),max_new=0,early=False,rules=['NEW_A'],symbols=None,input_dir=None,upgrade_checkpoint=False)
+            events=pd.DataFrame({'symbol':manifest['symbols']})
+            with patch.object(v,'parent',return_value=(manifest,events)),patch.object(v,'cohorts',return_value={'NEW_A':events}),patch.object(v,'checked',return_value=ref),patch.object(v,'load_minute',side_effect=[b,bad,b]) as download:
+                v.prepare(args);self.assertEqual(download.call_count,3)
+                self.assertTrue((out/'minutes'/'CUSDT.json').exists());self.assertFalse((out/'minutes'/'BUSDT.json').exists());self.assertFalse((out/'summary.json').exists())
+                c=json.loads((out/'coverage.json').read_text());self.assertEqual(c['phase'],'BLOCKED');self.assertEqual(len(c['records']),2);self.assertEqual(c['quarantined'][0]['symbol'],'BUSDT');self.assertEqual(c['pending'],[])
+                v.prepare(args);self.assertEqual(download.call_count,3);self.assertFalse((out/'summary.json').exists())
+                (out/'quarantine'/'BUSDT_1m.csv.gz').write_bytes(b'corrupt')
+                with self.assertRaisesRegex(ValueError,'Quarantine identity/hash mismatch'):v.prepare(args)
+
 if __name__=='__main__':unittest.main()
