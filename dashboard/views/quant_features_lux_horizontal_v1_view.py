@@ -22,7 +22,10 @@ def chart(b,q,cut,ref,days=4,post=False,top=5):
     fig.update_layout(height=720,xaxis_rangeslider_visible=False,legend=dict(orientation='h'),margin=dict(l=10,r=10,t=30,b=10));return fig
 
 def render_lux(st,root):
-    version=st.radio("Versión Horizontal Reference", ["V1 original", "V2 memoria", "V3 activación", "V3.1 comportamiento"], horizontal=True, index=1)
+    version=st.radio("Versión Horizontal Reference", ["V1 original", "V2 memoria", "V3 activación", "V3.1 comportamiento", "V3.3 ejecución"], horizontal=True, index=1)
+    if version=="V3.3 ejecución":
+        from dashboard.views.quant_features_lux_horizontal_v33_view import render_lux_v33
+        render_lux_v33(st,root);return
     if version=="V3.1 comportamiento":
         from dashboard.views.quant_features_lux_horizontal_v31_view import render_lux_v31
         render_lux_v31(st,root);return
