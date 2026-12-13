@@ -56,10 +56,46 @@ class ReconciliationV331(unittest.TestCase):
             self.assertEqual((rec['matched'],rec['mismatch'],rec['accepted_open_only'],rec['blocking_mismatch']),(0,1,1,0))
             self.assertEqual(rec['details'][0]['fields'],['open']);self.assertEqual(rec['details'][0]['values']['open'],{'minute':a,'parent':p})
             v.require_reconciliation('FLOKI',True,rec);self.assertEqual(b.open.iloc[0],a)
-    def test_large_open_blocked(self):
+    def test_large_open_audited(self):
         b,r=self.pair(.026,.0263);rec=v.reconcile_30m(b,r)
-        self.assertEqual(rec['blocking_mismatch'],1)
+        self.assertEqual((rec['accepted_open_only'],rec['open_only_over_5bps'],rec['blocking_mismatch']),(1,1,0))
+        self.assertTrue(rec['details'][0]['review_over_5bps']);v.require_reconciliation('S',True,rec)
+        self.assertEqual(b.open.iloc[0],.026);self.assertEqual(r.open.iloc[0],.0263)
+    def test_2z_reported_six_open_pairs(self):
+        pairs=[(.05353,.05351),(.05397,.054),(.05305,.05303),(.04696,.04695),(.04674,.04675),(.04568,.04567)]
+        b=minute([(a,.056,.044,.05) for a,p in pairs for _ in range(30)])
+        r=pd.DataFrame([[(i+1)*v.v1.STEP,p,.056,.044,.05,300,30000] for i,(a,p) in enumerate(pairs)],columns=v.v1.COLS)
+        rec=v.reconcile_30m(b,r);self.assertEqual((rec['groups'],rec['accepted_open_only'],rec['open_only_over_5bps'],rec['blocking_mismatch']),(6,6,1,0));self.assertAlmostEqual(rec['max_abs_accepted_open_bps'],5.555555555556424)
+        self.assertEqual([d['review_over_5bps'] for d in rec['details']],[False,True,False,False,False,False]);v.require_reconciliation('2ZUSDT',True,rec)
+    def test_open_outside_shared_range_blocked(self):
+        b,r=self.pair(.02629,.028);rec=v.reconcile_30m(b,r)
+        self.assertEqual(rec['blocking_mismatch'],1);self.assertEqual(rec['accepted_open_only'],0)
         with self.assertRaises(ValueError):v.require_reconciliation('S',True,rec)
+    def test_migrate_v331_exact_plan_and_hash(self):
+        with tempfile.TemporaryDirectory() as d:
+            pp=Path(d)/'plan.json';old=dict(runner_sha256=v.V331_RUNNER_SHA256,reconciliation_policy=v.V331_POLICY,parent='A',symbols=['S']);new=dict(old,runner_sha256='NEW',reconciliation_policy=v.RECON_POLICY)
+            v.v32.write_json(pp,old)
+            with self.assertRaises(ValueError):v.upgrade_plan(pp,new,False)
+            with self.assertRaises(ValueError):v.upgrade_plan(pp,dict(new,symbols=['B']),True)
+            v.v32.write_json(pp,dict(old,runner_sha256='unknown'))
+            with self.assertRaises(ValueError):v.upgrade_plan(pp,new,True)
+            v.v32.write_json(pp,old);v.upgrade_plan(pp,new,True)
+            self.assertEqual(json.loads(pp.read_text()),new);self.assertEqual(json.loads(pp.with_name('plan_v331_original.json').read_text()),old)
+    def test_resume_v331_with_open_review(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)/'parent';root.mkdir();out=Path(d)/'out';out.mkdir();folder=out/'minutes';folder.mkdir()
+            start=v.v32.DAY;end=start+v.v1.STEP;lo=0;hi=end+2940*v.MIN
+            b=minute([(100,101,99,100)]*(hi//v.MIN));ref=pd.DataFrame([[t,100,101,99,100,300,30000] for t in range(v.v1.STEP,hi+1,v.v1.STEP)],columns=v.v1.COLS)
+            manifest=dict(symbols=['AUSDT','BUSDT'],plan=dict(start_ms=start,end_ms=end));(root/'summary.json').write_text('{}')
+            args=SimpleNamespace(run=str(root),out=str(out),max_new=1,early=False,rules=['NEW_A'],symbols=None,input_dir=None,upgrade_checkpoint=True)
+            plan=dict(version=v.VERSION,parent=str(root.resolve()),parent_sha256=v.v32.hashfile(root/'summary.json'),runner_sha256=v.V331_RUNNER_SHA256,reconciliation_policy=v.V331_POLICY,rules=['NEW_A'],symbols=manifest['symbols'],start_ms=start,end_ms=end,lo_ms=lo,hi_ms=hi,early=False,input_dir=None)
+            v.v32.write_json(out/'plan.json',plan);path=folder/'AUSDT_1m.csv.gz';b.to_csv(path,index=False);hash0=v.v32.hashfile(path)
+            old_rec=dict(policy=v.V331_POLICY,matched=len(ref),mismatch=0)
+            v.v32.write_json(folder/'AUSDT.json',dict(symbol='AUSDT',bars=len(b),full=True,reconciliation=old_rec,legacy_reconciliation={'matched':len(ref),'mismatch':0},hashes={path.name:hash0}))
+            events=pd.DataFrame({'symbol':['AUSDT','BUSDT']});b2=b.copy();b2.loc[0,'open']=100.06
+            with patch.object(v,'parent',return_value=(manifest,events)),patch.object(v,'cohorts',return_value={'NEW_A':events}),patch.object(v,'checked',return_value=ref),patch.object(v,'load_minute',return_value=b2) as download:
+                v.prepare(args);download.assert_called_once_with('BUSDT',lo,hi,None)
+            m=json.loads((out/'summary.json').read_text());self.assertEqual(m['phase'],'COMPLETE');self.assertEqual(v.v32.hashfile(path),hash0);self.assertEqual(m['records'][0]['v331_reconciliation'],old_rec);self.assertIn('legacy_reconciliation',m['records'][0]);self.assertEqual(m['open_audit_totals']['open_only_over_5bps'],1);self.assertAlmostEqual(m['open_audit_totals']['max_abs_accepted_open_bps'],6.)
     def test_non_open_blocked(self):
         for c,delta in [('high',.001),('low',-.001),('close',.0001),('quote_volume',100)]:
             b,r=self.pair();r.loc[0,c]+=delta;rec=v.reconcile_30m(b,r)
