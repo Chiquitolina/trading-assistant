@@ -1,3 +1,4 @@
+
 """Read-only export for UQ LUX 91d. Uses existing V33 rule selection, no network.
 Run from repository root: PYTHONPATH=. python /tmp/uq_lux_91d_signal_audit.py
 """
