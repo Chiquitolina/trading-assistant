@@ -1,7 +1,7 @@
 """Public Binance USD-M 5m / 1d archive fetcher. No credentials, no orders.
 Only writes under --cache and --out; download dates are explicit UTC [start,end).
 """
-import argparse,calendar,concurrent.futures,hashlib,io,json,re,time,urllib.request,urllib.error,zipfile
+import argparse,calendar,concurrent.futures,hashlib,io,json,re,time,urllib.request,urllib.error,urllib.parse,zipfile
 from datetime import date,timedelta
 from pathlib import Path
 import pandas as pd
@@ -34,9 +34,22 @@ def get(url):
 def atomic_write(path,data):
     tmp=path.with_name(path.name+'.tmp');tmp.write_bytes(data);tmp.replace(path)
 
+def valid_symbol(symbol):
+    # Binance lists Unicode tickers as well as ASCII ones. Keep the exact
+    # exchange spelling; reject separators, controls, punctuation and traversal.
+    return bool(symbol) and symbol == symbol.upper() and all(
+        c.isalpha() or c in '0123456789' for c in symbol
+    )
+
+def archive_url(symbol,kind,key,interval):
+    if not valid_symbol(symbol):
+        raise ValueError(f'invalid symbol: {symbol!r}')
+    filename=f'{symbol}-{interval}-{key}.zip'
+    return f'{BASE}/{kind}/klines/{urllib.parse.quote(symbol,safe="")}/{interval}/{urllib.parse.quote(filename,safe="")}'
+
 def verified_archive(symbol,kind,key,cache,interval):
+    url=archive_url(symbol,kind,key,interval)
     filename=f'{symbol}-{interval}-{key}.zip';path=cache/symbol/filename;checksum=path.with_suffix('.zip.CHECKSUM');path.parent.mkdir(parents=True,exist_ok=True)
-    url=f'{BASE}/{kind}/klines/{symbol}/{interval}/{filename}'
     raw=checksum.read_bytes() if checksum.exists() else get(url+'.CHECKSUM')
     sha=raw.decode().split()[0].lower()
     if not re.fullmatch('[0-9a-f]{64}',sha):raise ValueError('invalid official checksum')
@@ -85,8 +98,9 @@ def fetch_symbol(symbol,start,end,cache,out,interval):
 def main():
     p=argparse.ArgumentParser();p.add_argument('--interval',choices=['5m','1d'],required=True);p.add_argument('--universe',required=True);p.add_argument('--start',required=True);p.add_argument('--end',required=True);p.add_argument('--cache',required=True);p.add_argument('--out',required=True);p.add_argument('--workers',type=int,default=3);p.add_argument('--limit',type=int);a=p.parse_args();start=date.fromisoformat(a.start);end=date.fromisoformat(a.end)
     if start>=end or not 1<=a.workers<=6:raise ValueError('invalid interval/workers')
-    symbols=sorted(set(Path(a.universe).read_text().split()));symbols=['BTCUSDT']+[s for s in symbols if s!='BTCUSDT']
-    if any(not re.fullmatch('[A-Z0-9]+',s) for s in symbols):raise ValueError('invalid symbol')
+    symbols=sorted(set(Path(a.universe).read_text(encoding='utf-8-sig').split()));symbols=['BTCUSDT']+[s for s in symbols if s!='BTCUSDT']
+    invalid=[s for s in symbols if not valid_symbol(s)]
+    if invalid:raise ValueError(f'invalid symbols: {invalid!r}')
     if a.limit is not None:symbols=symbols[:a.limit]
     cache=Path(a.cache);out=Path(a.out);out.mkdir(parents=True,exist_ok=True);results=[]
     with concurrent.futures.ThreadPoolExecutor(max_workers=a.workers) as pool:
