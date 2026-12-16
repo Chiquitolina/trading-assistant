@@ -12,8 +12,9 @@ from engine.live.data.market_intelligence_live_v11 import boundary
 from engine.live.data.market_intelligence_v12 import Context,num,frame_context
 from engine.live.data.regime_intelligence_v13 import evaluate,historical_rows,lifecycle
 from engine.live.data.market_flow_v13 import cvd
+from engine.live.data.event_performance_v13e import HORIZONS, measure, formation_candles, load_bars
 
-p=argparse.ArgumentParser();p.add_argument('--run',required=True);p.add_argument('--live-db',required=True);p.add_argument('--intelligence-db',required=True);p.add_argument('--flow-history');p.add_argument('--divergence-db');p.add_argument('--divergence-history-db');args=p.parse_args()
+p=argparse.ArgumentParser();p.add_argument('--run',required=True);p.add_argument('--live-db',required=True);p.add_argument('--intelligence-db',required=True);p.add_argument('--flow-history');p.add_argument('--divergence-db');p.add_argument('--divergence-history-db');p.add_argument('--btc-bars',help='BTCUSDT 1m OHLCV, close_ms exclusive; default sibling bars_1m.csv.gz');args=p.parse_args()
 st.set_page_config(page_title='Quant System · Intelligence V1.3-C',layout='wide')
 GREEN='#35b798';RED='#ef6066';AMBER='#e3b35b';GRAY='#999fa7';WHITE='#e3e6ec';PANEL='#1a1d23'
 st.markdown('''<style>
@@ -248,6 +249,46 @@ def flow_page(flows,seq,assets,tf,ctx,t):
     z=[[num(assets.get(k,{}).get(s,{}).get('pressure')) for k in TF] for s in names];fig=go.Figure(go.Heatmap(x=list(TF),y=names,z=z,zmin=-100,zmax=100,colorscale=[[0,RED],[.5,'#313640'],[1,GREEN]],colorbar=dict(title='Delta %'),hoverongaps=False,hovertemplate='%{y} %{x}<br>%{z:.2f}%<extra></extra>'));fig.update_yaxes(autorange='reversed');plot(fig,'heatmap',max(340,min(3500,22*len(names)+100)))
     ranks=[dict(Symbol=s,**{'Pressure %':a.get('pressure'),'Delta USDT':a.get('delta'),'Volume USDT':a.get('quote'),'Return open-close %':a.get('return_pct'),'Trades':a.get('trades'),'Absorption proxy':a.get('absorption_proxy')}) for s,a in assets.get(tf,{}).items() if s in names];st.dataframe(pd.DataFrame(ranks),hide_index=True,width='stretch');st.caption('Proxy de absorción: |delta/volumen| ≥20% y cuerpo/rango ≤25%. No identifica órdenes pasivas ni footprint por precio.')
 
+@st.cache_data(show_spinner=False)
+def load_inspector_bars(path,stamp):
+    return load_bars(path)
+
+
+def inspector_bars():
+    path=Path(args.btc_bars) if args.btc_bars else Path(args.run).resolve().parent/'bars_1m.csv.gz'
+    if not path.is_file():return None
+    return load_inspector_bars(str(path),path.stat().st_mtime_ns)
+
+
+def event_performance(e,bars,t):
+    st.subheader('Event Performance Inspector')
+    st.caption('Resultados brutos direccionales, no backtest de ejecución. MFE/MAE desde la entrada simulada, no desde el extremo ni desde la confirmación. Para LIVE se exige registro efectivo; para reconstruido se aproxima disponibilidad al cierre.')
+    if bars is None:
+        st.info('No está disponible el archivo BTC 1m. Usá --btc-bars con la ruta al histórico.');return
+    a,b=st.columns(2);h=a.selectbox('Horizonte de evaluación (min)',list(HORIZONS),index=5,key='event_perf_h');delay=b.selectbox('Latencia adicional simulada (s)',[0,30,60,120,300],index=0,key='event_perf_delay')
+    res=measure(bars,e,t,delay);row=next(r for r in res['rows'] if r['horizon_min']==h)
+    st.caption('Decisión: '+utc(res['decision_ms'])+' · entrada: '+utc(res['entry_ms'])+' · precio open 1m: '+fmt(res['entry_price'])+' · salida: '+utc(row['exit_ms']))
+    cards([('MFE',fmt(row['mfe_pct'],'%',signed=True),'Excursión favorable bruta',GREEN),('MAE',fmt(row['mae_pct'],'%',signed=True),'Excursión adversa bruta',RED),('RETORNO '+str(h)+'m',fmt(row['return_pct'],'%',signed=True),'Direccional bruto · '+row['state'],color(row['return_pct']))])
+    if row['state']!='OK':st.info('Horizonte pendiente o velas 1m faltantes. No se completa con valores parciales. El histórico BTC no cubre las fechas LIVE posteriores al archivo.')
+    entry=res['entry_ms'];end=entry+h*MIN;start=entry-30*MIN
+    # Candles at open time: show only fully closed 1m bars as of UI cutoff.
+    d=bars.loc[(bars.close_ms>start)&(bars.close_ms<=min(end,t))].set_index('close_ms').reindex(range(start+MIN,min(end,t)//MIN*MIN+1,MIN))
+    if d.close.notna().any():
+        x=pd.to_datetime(d.index-MIN,unit='ms',utc=True);fig=go.Figure(go.Candlestick(x=x,open=d.open,high=d.high,low=d.low,close=d.close,name='BTC 1m',increasing_line_color=GREEN,decreasing_line_color=RED))
+        def dt(z):return pd.to_datetime(z,unit='ms',utc=True).to_pydatetime()
+        fig.add_vrect(x0=dt(entry),x1=dt(min(end,t)) if t>=entry else dt(entry),fillcolor='#648abf',opacity=.08,line_width=0)
+        for label,z,c in [('Confirmación',e['confirmation_ms'],GRAY),('Disponible',e['available_ms'],AMBER),('Entrada',entry,GREEN)]:
+            if start<=z<=min(end,t):
+                fig.add_vline(x=dt(z),line_color=c,line_dash='dot');fig.add_annotation(x=dt(z),y=1,yref='paper',text=label,showarrow=False,font=dict(color=c,size=10),yshift=12 if label=='Confirmación' else -12 if label=='Disponible' else 0)
+        if res['entry_price'] is not None:
+            fig.add_hline(y=res['entry_price'],line_color=GRAY,line_dash='dash',annotation_text='Entrada')
+            if row['state']=='OK':
+                sign=1 if e['side']=='BULLISH' else -1
+                for k,c in [('mfe_pct',GREEN),('mae_pct',RED)]:fig.add_hline(y=res['entry_price']*(1+sign*row[k]/100),line_color=c,line_dash='dot',annotation_text=k.split('_')[0].upper())
+        fig.update_layout(xaxis_rangeslider_visible=False);plot(fig,'event_perf_candles',460)
+    st.dataframe(pd.DataFrame([{'Horizonte (min)':r['horizon_min'],'Salida UTC':utc(r['exit_ms']),'MFE %':r['mfe_pct'],'MAE %':r['mae_pct'],'Retorno bruto %':r['return_pct'],'Estado':r['state']} for r in res['rows']]),hide_index=True,width='stretch')
+    st.caption('Entrada: primer open de minuto estrictamente posterior a decisión + latencia; salida: close al horizonte. Sin comisiones, slippage ni funding. No se presupone el orden intravela de high/low. Solo velas cerradas hasta el corte seleccionado.')
+
 def divergence_page(tf,start,t,mode):
     st.subheader('Market Divergence & Exhaustion Intelligence')
     st.caption('Extremos de cierres BTC (2 velas a cada lado), comparados con Breadth y CVD en los mismos instantes. Candidatos descriptivos, no señales de ejecución.')
@@ -275,18 +316,23 @@ def divergence_page(tf,start,t,mode):
     ids={e['event_id']:e for e in events};key=st.selectbox('Inspeccionar candidato',list(ids),format_func=lambda k:utc(ids[k]['available_ms'])+' · '+ids[k]['side']+' · '+ids[k]['evidence'],key='div_event');e=ids[key]
     st.markdown(card(e['side']+' DIVERGENCE CANDIDATE',e['evidence'],'Confirmado geométricamente '+utc(e['confirmation_ms'])+' · disponible '+utc(e['available_ms']),GREEN if e['side']=='BULLISH' else RED),unsafe_allow_html=True)
     pts=e['points'];x=pd.to_datetime([p['close_ms'] for p in pts],unit='ms',utc=True);pmap={p['close_ms']:p for p in pts};ends=[e['pivot1_ms'],e['pivot2_ms']];px=pd.to_datetime(ends,unit='ms',utc=True)
-    fig=make_subplots(rows=3,cols=1,shared_xaxes=True,vertical_spacing=.08,subplot_titles=('BTC close','Market CVD · M USDT / segmento local','Market Breadth · % positivos'))
+    bars=inspector_bars();formation=formation_candles(bars,e,t) if bars is not None else None
+    use_candles=formation is not None and formation.close.notna().all() and np.allclose(formation.close.to_numpy(),[p['btc_price'] for p in pts],rtol=1e-6,atol=.01)
+    fig=make_subplots(rows=3,cols=1,shared_xaxes=True,vertical_spacing=.08,subplot_titles=('BTC OHLC · cierre UTC' if use_candles else 'BTC close · OHLC no disponible','Market CVD · M USDT / segmento local','Market Breadth · % positivos'))
+    if use_candles:fig.add_trace(go.Candlestick(x=x,open=formation.open,high=formation.high,low=formation.low,close=formation.close,name='BTC '+tf,increasing_line_color=GREEN,decreasing_line_color=RED),row=1,col=1)
     for i,k,c,scale in [(1,'btc_price',WHITE,1),(2,'cvd',GREEN,1e6),(3,'breadth',AMBER,1)]:
-        fig.add_trace(go.Scatter(x=x,y=[p[k]/scale for p in pts],name=k,line=dict(color=c),connectgaps=False),row=i,col=1)
-        fig.add_trace(go.Scatter(x=px,y=[pmap[z][k]/scale for z in ends],mode='lines+markers',showlegend=False,line=dict(color=GREEN if e['side']=='BULLISH' else RED,dash='dash',width=2)),row=i,col=1)
+        if i!=1 or not use_candles:fig.add_trace(go.Scatter(x=x,y=[p[k]/scale for p in pts],name=k,line=dict(color=c),connectgaps=False),row=i,col=1)
+        evidence=i==1 or (i==2 and 'CVD' in e['evidence']) or (i==3 and 'BREADTH' in e['evidence'])
+        fig.add_trace(go.Scatter(x=px,y=[pmap[z][k]/scale for z in ends],mode='lines+markers',showlegend=False,line=dict(color=(GREEN if e['side']=='BULLISH' else RED) if evidence else GRAY,dash='dash',width=2)),row=i,col=1)
     fig.add_vline(x=pd.to_datetime(e['confirmation_ms'],unit='ms',utc=True).to_pydatetime(),line_dash='dot',line_color=GRAY)
-    plot(fig,'divergence_event',650)
+    fig.update_xaxes(rangeslider_visible=False);plot(fig,'divergence_event',650)
     cards([('BTC CHANGE',fmt(e['price_change_pct'],'%',signed=True),'Entre extremos',color(e['price_change_pct'])),('BREADTH CHANGE',fmt(e['breadth_change_pp'],' pp',signed=True),'Entre extremos',color(e['breadth_change_pp'])),('CVD CHANGE',fmt(e['cvd_change_usdt']/1e6,' M',signed=True),'USDT entre extremos',color(e['cvd_change_usdt']))])
     st.caption('CVD local desde cero antes del primer punto; se exige misma cohorte de Flow. Breadth exige igual conteo válido pero no se conoce la identidad exacta de sus integrantes. Umbrales exploratorios: BTC 0,10%, Breadth 5 pp, flujo neto 1% del volumen entre extremos. No se ha validado una reversión ni ventaja económica.')
-    st.json({k:v for k,v in e.items() if k!='points'})
+    event_performance(e,bars,t)
+    with st.expander('Auditoría del evento'):st.json({k:v for k,v in e.items() if k!='points'})
 
 def page():
-    st.markdown('<div class="mi-title">QUANT SYSTEM</div><div class="mi-d">UNIVERSAL MARKET INTELLIGENCE V1.3-C.1 · RESEARCH ONLY</div>',unsafe_allow_html=True)
+    st.markdown('<div class="mi-title">QUANT SYSTEM</div><div class="mi-d">UNIVERSAL MARKET INTELLIGENCE V1.3-E.1 · EVENT INSPECTOR · RESEARCH ONLY</div>',unsafe_allow_html=True)
     page_name=st.radio('Módulo',['Overview','Regime Intelligence','Market Flow','Market Divergence','Data Quality'],horizontal=True);mode=st.radio('Modo',['LIVE','HISTORICAL'],horizontal=True);cols=st.columns(2);tf=cols[0].selectbox('Temporalidad',list(TF),index=3);days=cols[1].selectbox('Ventana (días)',[1,3,7,15,30,60,102],index=0);now=int(time.time()*1000);status={};assets={};t=now
     try:
         if mode=='LIVE':
