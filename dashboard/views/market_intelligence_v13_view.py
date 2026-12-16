@@ -13,8 +13,8 @@ from engine.live.data.market_intelligence_v12 import Context,num,frame_context
 from engine.live.data.regime_intelligence_v13 import evaluate,historical_rows,lifecycle
 from engine.live.data.market_flow_v13 import cvd
 
-p=argparse.ArgumentParser();p.add_argument('--run',required=True);p.add_argument('--live-db',required=True);p.add_argument('--intelligence-db',required=True);p.add_argument('--flow-history');args=p.parse_args()
-st.set_page_config(page_title='Quant System · Intelligence V1.3.1',layout='wide')
+p=argparse.ArgumentParser();p.add_argument('--run',required=True);p.add_argument('--live-db',required=True);p.add_argument('--intelligence-db',required=True);p.add_argument('--flow-history');p.add_argument('--divergence-db');p.add_argument('--divergence-history-db');args=p.parse_args()
+st.set_page_config(page_title='Quant System · Intelligence V1.3-C',layout='wide')
 GREEN='#35b798';RED='#ef6066';AMBER='#e3b35b';GRAY='#999fa7';WHITE='#e3e6ec';PANEL='#1a1d23'
 st.markdown('''<style>
 .stApp{background:#101318;color:#e3e6ec}.block-container{max-width:1510px;padding-top:1.8rem}.mi-card{background:#1a1d23;border:1px solid #353b45;border-radius:12px;padding:15px 18px;min-height:130px;margin-bottom:8px}.mi-k{font-size:11px;letter-spacing:.11em;color:#a4abb6;font-weight:700}.mi-v{font-size:31px;line-height:1.2;font-weight:750;margin:7px 0;letter-spacing:-.7px}.mi-d{font-size:12px;color:#a4abb6}.mi-title{font-size:30px;font-weight:800;letter-spacing:-.8px}.mi-strip{display:flex;height:22px;border-radius:4px;overflow:hidden;margin:10px 0}.mi-strip div{text-align:center;font-weight:700;font-size:12px;line-height:22px;color:white}.mi-phase{display:inline-block;padding:7px 12px;border-radius:5px;background:#272e38;margin:3px;font-size:12px}
@@ -243,9 +243,46 @@ def flow_page(flows,seq,assets,tf,ctx,t):
     z=[[num(assets.get(k,{}).get(s,{}).get('pressure')) for k in TF] for s in names];fig=go.Figure(go.Heatmap(x=list(TF),y=names,z=z,zmin=-100,zmax=100,colorscale=[[0,RED],[.5,'#313640'],[1,GREEN]],colorbar=dict(title='Delta %'),hoverongaps=False,hovertemplate='%{y} %{x}<br>%{z:.2f}%<extra></extra>'));fig.update_yaxes(autorange='reversed');plot(fig,'heatmap',max(340,min(3500,22*len(names)+100)))
     ranks=[dict(Symbol=s,**{'Pressure %':a.get('pressure'),'Delta USDT':a.get('delta'),'Volume USDT':a.get('quote'),'Return open-close %':a.get('return_pct'),'Trades':a.get('trades'),'Absorption proxy':a.get('absorption_proxy')}) for s,a in assets.get(tf,{}).items() if s in names];st.dataframe(pd.DataFrame(ranks),hide_index=True,width='stretch');st.caption('Proxy de absorción: |delta/volumen| ≥20% y cuerpo/rango ≤25%. No identifica órdenes pasivas ni footprint por precio.')
 
+def divergence_page(tf,start,t,mode):
+    st.subheader('Market Divergence & Exhaustion Intelligence')
+    st.caption('Extremos de cierres BTC (2 velas a cada lado), comparados con Breadth y CVD en los mismos instantes. Candidatos descriptivos, no señales de ejecución.')
+    path=args.divergence_db if mode=='LIVE' else args.divergence_history_db
+    if not path or not Path(path).is_file():
+        st.info('Base de divergencias aún no disponible. Iniciar el detector independiente o reconstruir el histórico.');return
+    with closing(sqlite3.connect(Path(path).resolve().as_uri()+'?mode=ro',uri=True,timeout=5)) as db:
+        row=db.execute('SELECT payload FROM status WHERE id=1').fetchone();status=json.loads(row[0]) if row else {}
+        if status.get('mode')!=mode:
+            st.warning('La base corresponde a otro modo.');return
+        if mode=='LIVE' and (status.get('state')!='OK' or not 0<=int(time.time()*1000)-status.get('heartbeat_ms',0)<=180000):st.warning('Detector no actualizado o fuentes no disponibles; se muestran solo eventos guardados, no contexto vigente.')
+        if mode=='HISTORICAL' and status.get('state')!='COMPLETE':st.warning('Reconstrucción no confirmada como completa.')
+        # Restrict observed LIVE records to their actual registration time.
+        sql='SELECT payload FROM events WHERE tf=? AND available_ms BETWEEN ? AND ?';params=[tf,start,t]
+        if mode=='LIVE':sql+=' AND recorded_ms<=?';params.append(t)
+        events=[json.loads(x[0]) for x in db.execute(sql+' ORDER BY available_ms DESC',params)]
+    q=status.get('frames',{}).get(tf,{})
+    cards([('BULLISH CANDIDATES',str(sum(e['side']=='BULLISH' for e in events)),'Ventana elegida',GREEN),('BEARISH CANDIDATES',str(sum(e['side']=='BEARISH' for e in events)),'Ventana elegida',RED),('DUAL EVIDENCE',str(sum(e['evidence']=='CVD + BREADTH' for e in events)),'CVD y Breadth',AMBER),('VALID PAIRS',str(q.get('valid_pairs','N/D')),'Último escaneo, no ventana UI',WHITE)])
+    st.caption('Último par válido: '+utc(q.get('latest_pair_ms'))+' · estado '+str(status.get('state','N/D'))+' · '+tf)
+    side=st.selectbox('Dirección',['Todas','BULLISH','BEARISH'],key='div_side');ev=st.selectbox('Evidencia',['Todas','CVD + BREADTH','CVD','BREADTH'],key='div_evidence')
+    events=[e for e in events if (side=='Todas' or e['side']==side) and (ev=='Todas' or e['evidence']==ev)]
+    if not events:
+        st.info('No hay candidatos que cumplan los criterios en esta ventana. Un par válido no implica una divergencia.');return
+    st.dataframe(pd.DataFrame([{'Disponible UTC':utc(e['available_ms']),'Registrado UTC':utc(e['recorded_ms']),'Dirección':e['side'],'Evidencia':e['evidence'],'BTC Δ %':e['price_change_pct'],'Breadth Δ pp':e['breadth_change_pp'],'CVD Δ M USDT':e['cvd_change_usdt']/1e6,'Presión entre extremos %':e['span_pressure_pct'],'Origen':e['origin']} for e in events]),hide_index=True,width='stretch')
+    ids={e['event_id']:e for e in events};key=st.selectbox('Inspeccionar candidato',list(ids),format_func=lambda k:utc(ids[k]['available_ms'])+' · '+ids[k]['side']+' · '+ids[k]['evidence'],key='div_event');e=ids[key]
+    st.markdown(card(e['side']+' DIVERGENCE CANDIDATE',e['evidence'],'Confirmado geométricamente '+utc(e['confirmation_ms'])+' · disponible '+utc(e['available_ms']),GREEN if e['side']=='BULLISH' else RED),unsafe_allow_html=True)
+    pts=e['points'];x=pd.to_datetime([p['close_ms'] for p in pts],unit='ms',utc=True);pmap={p['close_ms']:p for p in pts};ends=[e['pivot1_ms'],e['pivot2_ms']];px=pd.to_datetime(ends,unit='ms',utc=True)
+    fig=make_subplots(rows=3,cols=1,shared_xaxes=True,vertical_spacing=.08,subplot_titles=('BTC close','Market CVD · M USDT / segmento local','Market Breadth · % positivos'))
+    for i,k,c,scale in [(1,'btc_price',WHITE,1),(2,'cvd',GREEN,1e6),(3,'breadth',AMBER,1)]:
+        fig.add_trace(go.Scatter(x=x,y=[p[k]/scale for p in pts],name=k,line=dict(color=c),connectgaps=False),row=i,col=1)
+        fig.add_trace(go.Scatter(x=px,y=[pmap[z][k]/scale for z in ends],mode='lines+markers',showlegend=False,line=dict(color=GREEN if e['side']=='BULLISH' else RED,dash='dash',width=2)),row=i,col=1)
+    fig.add_vline(x=pd.to_datetime(e['confirmation_ms'],unit='ms',utc=True).to_pydatetime(),line_dash='dot',line_color=GRAY)
+    plot(fig,'divergence_event',650)
+    cards([('BTC CHANGE',fmt(e['price_change_pct'],'%',signed=True),'Entre extremos',color(e['price_change_pct'])),('BREADTH CHANGE',fmt(e['breadth_change_pp'],' pp',signed=True),'Entre extremos',color(e['breadth_change_pp'])),('CVD CHANGE',fmt(e['cvd_change_usdt']/1e6,' M',signed=True),'USDT entre extremos',color(e['cvd_change_usdt']))])
+    st.caption('CVD local desde cero antes del primer punto; se exige misma cohorte de Flow. Breadth exige igual conteo válido pero no se conoce la identidad exacta de sus integrantes. Umbrales exploratorios: BTC 0,10%, Breadth 5 pp, flujo neto 1% del volumen entre extremos. No se ha validado una reversión ni ventaja económica.')
+    st.json({k:v for k,v in e.items() if k!='points'})
+
 def page():
-    st.markdown('<div class="mi-title">QUANT SYSTEM</div><div class="mi-d">UNIVERSAL MARKET INTELLIGENCE V1.3.1 · RESEARCH ONLY</div>',unsafe_allow_html=True)
-    page_name=st.radio('Módulo',['Overview','Regime Intelligence','Market Flow','Data Quality'],horizontal=True);mode=st.radio('Modo',['LIVE','HISTORICAL'],horizontal=True);cols=st.columns(2);tf=cols[0].selectbox('Temporalidad',list(TF),index=3);days=cols[1].selectbox('Ventana (días)',[1,3,7,15,30,60,102],index=0);now=int(time.time()*1000);status={};assets={};t=now
+    st.markdown('<div class="mi-title">QUANT SYSTEM</div><div class="mi-d">UNIVERSAL MARKET INTELLIGENCE V1.3-C · RESEARCH ONLY</div>',unsafe_allow_html=True)
+    page_name=st.radio('Módulo',['Overview','Regime Intelligence','Market Flow','Market Divergence','Data Quality'],horizontal=True);mode=st.radio('Modo',['LIVE','HISTORICAL'],horizontal=True);cols=st.columns(2);tf=cols[0].selectbox('Temporalidad',list(TF),index=3);days=cols[1].selectbox('Ventana (días)',[1,3,7,15,30,60,102],index=0);now=int(time.time()*1000);status={};assets={};t=now
     try:
         if mode=='LIVE':
             start=t-days*86400000;ctx=Context.live(args.live_db,start-2*86400000,t);flows,seq,r,rseq,assets,status=read_live(t,start,tf);age=(t-status.get('heartbeat_ms',0))/1000
@@ -264,6 +301,7 @@ def page():
         if page_name=='Overview':overview(ctx,t,flows,mode,status)
         elif page_name=='Regime Intelligence':regime_page(r,rseq,ctx,t,tf,flows)
         elif page_name=='Market Flow':flow_page(flows,seq,assets,tf,ctx,t)
+        elif page_name=='Market Divergence':divergence_page(tf,start,t,mode)
         else:
             st.subheader('Data Quality');st.json(status);rows=ctx.rows(t);st.dataframe(pd.DataFrame([{'TF':k,'V1.1 coverage %':rows[k].get('coverage_pct'),'V1.1 close UTC':utc(rows[k].get('close_ms')),'Flow coverage %':flows.get(k,{}).get('coverage_pct'),'Flow close UTC':utc(flows.get(k,{}).get('close_ms')),'Flow missing':len(flows.get(k,{}).get('missing_symbols',[])),'REST errors':len(flows.get(k,{}).get('errors',{}))} for k in TF]),hide_index=True,width='stretch')
             for k,v in flows.items():
