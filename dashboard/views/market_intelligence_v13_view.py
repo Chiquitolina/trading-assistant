@@ -14,10 +14,11 @@ from engine.live.data.regime_intelligence_v13 import evaluate,historical_rows,li
 from engine.live.data.market_flow_v13 import cvd
 
 p=argparse.ArgumentParser();p.add_argument('--run',required=True);p.add_argument('--live-db',required=True);p.add_argument('--intelligence-db',required=True);p.add_argument('--flow-history');args=p.parse_args()
-st.set_page_config(page_title='Quant System · Intelligence V1.3',layout='wide')
+st.set_page_config(page_title='Quant System · Intelligence V1.3.1',layout='wide')
 GREEN='#35b798';RED='#ef6066';AMBER='#e3b35b';GRAY='#999fa7';WHITE='#e3e6ec';PANEL='#1a1d23'
 st.markdown('''<style>
 .stApp{background:#101318;color:#e3e6ec}.block-container{max-width:1510px;padding-top:1.8rem}.mi-card{background:#1a1d23;border:1px solid #353b45;border-radius:12px;padding:15px 18px;min-height:130px;margin-bottom:8px}.mi-k{font-size:11px;letter-spacing:.11em;color:#a4abb6;font-weight:700}.mi-v{font-size:31px;line-height:1.2;font-weight:750;margin:7px 0;letter-spacing:-.7px}.mi-d{font-size:12px;color:#a4abb6}.mi-title{font-size:30px;font-weight:800;letter-spacing:-.8px}.mi-strip{display:flex;height:22px;border-radius:4px;overflow:hidden;margin:10px 0}.mi-strip div{text-align:center;font-weight:700;font-size:12px;line-height:22px;color:white}.mi-phase{display:inline-block;padding:7px 12px;border-radius:5px;background:#272e38;margin:3px;font-size:12px}
+.mi-overview-card{min-height:305px;display:flex;flex-direction:column;gap:2px}.mi-mini-distribution{height:43px;margin-top:7px}.mi-mini-strip{height:12px;display:flex;overflow:hidden;border-radius:4px;background:#303640}.mi-mini-legend{display:flex;justify-content:space-between;font-size:11px;margin-top:5px;font-weight:600}.mi-mini-label{color:#a4abb6;font-size:10px;letter-spacing:.03em;margin-top:5px}.mi-mini-svg{display:block;height:76px}.mi-mini-empty{height:76px;display:flex;align-items:center;justify-content:center;font-size:11px;color:#929aa6;border:1px dashed #353b45;border-radius:5px}.mi-empty-strip{height:31px}.mi-mini-source{font-size:10px;color:#929aa6;margin-bottom:7px}.mi-mini-foot{border-top:1px solid #353b45;padding-top:9px;font-size:11px;color:#a4abb6;margin-top:auto;line-height:1.5}
 </style>''',unsafe_allow_html=True)
 
 def esc(x):return html.escape(str(x))
@@ -67,14 +68,117 @@ def read_live(t,start,tf):
 
 def flow_pressure(r):return num(r.get('pressure_pct')) if not r.get('pilot') else None
 
-def overview(ctx,t,flows):
+# V1.3.1: compact read-only charts, independent selectors, no synthetic values.
+def mini_context(ctx,tf,t,key,n=24):
+    end=boundary(t-ctx.settle,tf);step=TF[tf]*MIN
+    grid=list(range(end-(n-1)*step,end+1,step));values=[]
+    from bisect import bisect_right
+    for c in grid:
+        raw=ctx.frames.get(tf,{}).get(c);r={}
+        if raw is not None:
+            if ctx.observed:
+                i=bisect_right(raw[0],t)-1
+                if i>=0:r=raw[1][i]
+            else:r=raw
+        values.append(num(r.get(key)) if not r.get('pilot') else None)
+    source='Snapshots observados' if ctx.observed else 'Histórico reconstruido'
+    # Warmup chart can use the series already present in the exact current snapshot.
+    # Never mix reconstructed points with observed revisions in the same line.
+    if ctx.observed and sum(v is not None for v in values)<2:
+        r=ctx.at(tf,t);series={}
+        if not r.get('pilot'):
+            for p in r.get('series',[]):
+                c=num(p.get('close_ms'))
+                if c is not None and c in grid:series[int(c)]=num(p.get(key))
+        if sum(v is not None for v in series.values())>sum(v is not None for v in values):
+            values=[series.get(c) for c in grid];source='Reconstruido al observar el cierre'
+    return values,source
+
+
+def mini_flow(tf,t,mode,status,n=12):
+    settle=int(status.get('settle',90))*1000 if mode=='LIVE' else 0
+    end=boundary(t-settle,tf);step=TF[tf]*MIN;start=end-(n-1)*step
+    grid=range(start,end+1,step);rows={}
+    if mode=='LIVE':
+        age=t-num(status.get('heartbeat_ms',0)) if num(status.get('heartbeat_ms')) is not None else float('inf')
+        if not status or status.get('pilot') or age>180000 or age<0:return [None]*n,'Snapshots LIVE no disponibles'
+        path=Path(args.intelligence_db)
+        if path.is_file():
+            with closing(sqlite3.connect(path.resolve().as_uri()+'?mode=ro',uri=True,timeout=5)) as db:
+                for c,o,p in db.execute('SELECT close_ms,observed_ms,payload FROM flow WHERE tf=? AND close_ms BETWEEN ? AND ? AND observed_ms<=? ORDER BY close_ms,observed_ms',(tf,start,end,t)):
+                    rows[c]=json.loads(p)
+        source='Snapshots observados'
+    else:
+        _,seq=historical_flow(tf,t,start);rows=dict(seq);source='Histórico reconstruido'
+    return [flow_pressure(rows.get(c,{})) for c in grid],source
+
+
+def mini_svg(values,kind='line',c=WHITE,domain=None,reference=None):
+    # SVG without JS or extra dependencies. Empty time slots are real gaps.
+    v=[num(x) for x in values];finite=[x for x in v if x is not None]
+    if not finite:return '<div class="mi-mini-empty">Sin muestras válidas</div>'
+    w,h=300,76;left,right,top,bottom=5,295,7,69
+    lo,hi=domain if domain is not None else (min(finite),max(finite))
+    if kind=='bar':
+        m=max(5,max(abs(x) for x in finite));lo,hi=-m,m;reference=0
+    if hi==lo:lo-=max(abs(lo)*.001,1e-6);hi+=max(abs(hi)*.001,1e-6)
+    def y(x):return bottom-(x-lo)/(hi-lo)*(bottom-top)
+    def x(i):return left+(right-left)*i/max(1,len(v)-1)
+    pieces=[]
+    if reference is not None:
+        pieces.append(f'<line x1="{left}" x2="{right}" y1="{y(reference):.2f}" y2="{y(reference):.2f}" stroke="#626a76" stroke-width=".8" stroke-dasharray="3 4"/>')
+    if kind=='bar':
+        width=(right-left)/max(1,len(v));zero=y(0)
+        for i,a in enumerate(v):
+            if a is None:continue
+            pos=left+(i+.5)*width;yy=y(a);height=max(1,abs(yy-zero));fill=color(a)
+            pieces.append(f'<rect x="{pos-width*.34:.2f}" y="{min(yy,zero):.2f}" width="{width*.68:.2f}" height="{height:.2f}" rx="1.6" fill="{fill}"><title>{esc(fmt(a,"%",signed=True))}</title></rect>')
+    else:
+        group=[]
+        def flush():
+            if len(group)>1:pieces.append('<polyline points="'+' '.join(f'{a:.2f},{b:.2f}' for a,b in group)+f'" stroke="{c}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none"/>')
+            elif group:pieces.append(f'<circle cx="{group[0][0]:.2f}" cy="{group[0][1]:.2f}" r="2.5" fill="{c}"/>')
+        for i,a in enumerate(v):
+            if a is None:flush();group=[]
+            else:group.append((x(i),y(a)))
+        flush()
+        if v[-1] is not None:pieces.append(f'<circle cx="{x(len(v)-1):.2f}" cy="{y(v[-1]):.2f}" r="2.5" fill="{c}"/>')
+    return f'<svg class="mi-mini-svg" viewBox="0 0 {w} {h}" width="100%" height="76" role="img" aria-label="Serie temporal de cierres">'+''.join(pieces)+'</svg>'
+
+
+def mini_strip(values,labels,colors):
+    v=[num(x) for x in values]
+    if any(x is None or x<0 for x in v) or sum(v)<=0:return '<div class="mi-mini-empty mi-empty-strip">Distribución N/D</div>'
+    total=sum(v);segments=''.join(f'<span style="width:{100*x/total:.5f}%;background:{c}"></span>' for x,c in zip(v,colors))
+    legend=''.join(f'<span style="color:{c}">{esc(l)}</span>' for l,c in zip(labels,colors))
+    return f'<div class="mi-mini-strip">{segments}</div><div class="mi-mini-legend">{legend}</div>'
+
+
+def overview_card(title,value,description,c,chart_label,chart,foot,source,strip=''):
+    return (f'<div class="mi-card mi-overview-card"><div class="mi-k">{esc(title)}</div>'
+            f'<div class="mi-v" style="color:{c}">{esc(value)}</div><div class="mi-d">{esc(description)}</div>'
+            f'<div class="mi-mini-distribution">{strip}</div><div class="mi-mini-label">{esc(chart_label)}</div>{chart}'
+            f'<div class="mi-mini-source">{esc(source)}</div><div class="mi-mini-foot">{esc(foot)}</div></div>')
+
+
+def overview(ctx,t,flows,mode,status):
     cols=st.columns(3);bt=cols[0].selectbox('BTC Regime',list(TF),index=3,key='ov_b');br=cols[1].selectbox('Market Breadth',list(TF),index=2,key='ov_r');fl=cols[2].selectbox('Market Flow',list(TF),index=4,key='ov_f');rows=ctx.rows(t)
     rb=rows[bt];rr=rows[br];rf=rows[fl];flow=flows.get(fl,{})
-    cards([('BTC REGIME · '+bt,fmt(rb.get('return_pct'),'%',signed=True),'BTC 24h '+fmt(rb.get('btc_return_24h'),'%',signed=True)+' · cierre '+utc(rb.get('close_ms')),color(rb.get('return_pct'))),('MARKET BREADTH · '+br,fmt(rr.get('breadth'),'%'),'Cobertura '+fmt(rr.get('coverage_pct'),'%')+' · positivos',color((num(rr.get('breadth'))-50) if num(rr.get('breadth')) is not None else None)),('MARKET FLOW · '+fl,fmt(rf.get('median_relative_volume'),'×'),'Presión agresora '+fmt(flow_pressure(flow),'%',signed=True)+' · distinta de RV',color(flow_pressure(flow)))])
+    bv,bs=mini_context(ctx,bt,t,'btc_price');rv,rs=mini_context(ctx,br,t,'breadth');fv,fs=mini_flow(fl,t,mode,status)
+    btc_color=color(rb.get('return_pct'));breadth_value=num(rr.get('breadth'));bc=color(breadth_value-50 if breadth_value is not None else None);pressure=flow_pressure(flow)
+    counts=[num(rr.get(k)) for k in ('positive_symbols','flat_symbols','negative_symbols')];total=num(rr.get('valid_symbols'))
+    breadth_strip=mini_strip(counts,[fmt(counts[0],digits=0)+' ↑',fmt(counts[1],digits=0)+' =',fmt(counts[2],digits=0)+' ↓'],[GREEN,GRAY,RED]) if breadth_value is not None and total is not None and all(x is not None for x in counts) and sum(counts)==total else mini_strip([None],[],[])
+    buy=num(flow.get('buy_share_pct')) if pressure is not None else None
+    flow_strip=mini_strip([buy,100-buy],[fmt(buy,'%')+' buy',fmt(100-buy,'%')+' sell'],[GREEN,RED]) if buy is not None and 0<=buy<=100 else mini_strip([None],[],[])
+    summaries=' · '.join(k+' '+fmt(rows[k].get('return_pct'),'%',signed=True) for k in ('1h','4h','1D'))
+    panels=[overview_card('BTC REGIME · '+bt,fmt(rb.get('return_pct'),'%',signed=True),'BTC 24h '+fmt(rb.get('btc_return_24h'),'%',signed=True),btc_color,'BTC · últimos 24 cierres',mini_svg(bv,c=btc_color),summaries+' · '+utc(rb.get('close_ms')),bs),
+        overview_card('MARKET BREADTH · '+br,fmt(breadth_value,'%'),'Símbolos positivos · universo Flow',bc,'Breadth % · últimos 24 cierres',mini_svg(rv,c=bc,domain=(0,100),reference=50),'Cobertura '+fmt(rr.get('coverage_pct'),'%')+' · Δ '+fmt(rr.get('breadth_delta_pp'),' pp',signed=True)+' · '+utc(rr.get('close_ms')),rs,breadth_strip),
+        overview_card('MARKET FLOW · '+fl,fmt(rf.get('median_relative_volume'),'×'),'Volumen relativo · presión '+fmt(pressure,'%',signed=True),color(pressure),'Taker pressure % · últimos 12 cierres',mini_svg(fv,kind='bar'),'Delta '+fmt(num(flow.get('delta_quote'))/1e6 if pressure is not None and num(flow.get('delta_quote')) is not None else None,' M USDT',signed=True)+' · '+utc(flow.get('close_ms')),fs,flow_strip)]
+    for col,panel in zip(cols,panels):col.markdown(panel,unsafe_allow_html=True)
     table=[]
     for tf,r in rows.items():
         f=frame_context(r);v=flows.get(tf,{});table.append({'TF':tf,'BTC %':f['btc'],'Breadth %':f['breadth'],'RV ×':f['volume'],'Regime V1.2':f['state'],'Taker pressure %':flow_pressure(v),'Coverage %':f['coverage'],'Close UTC':utc(r.get('close_ms'))})
-    st.dataframe(pd.DataFrame(table),hide_index=True,width='stretch');st.caption('V1.2 permanece disponible en su archivo original. Overview V1.3 integra flujo agresor sin reemplazar métricas previas.')
+    st.dataframe(pd.DataFrame(table),hide_index=True,width='stretch');st.caption('Mini gráficos: espacios vacíos = cierres sin datos válidos; no se sustituye el cierre actual. RV mide volumen relativo; taker pressure mide agresión real. V1.2 permanece disponible en su archivo original.')
 
 def regime_page(r,seq,ctx,t,tf,flows):
     g=r.get('global',{});frames=r.get('frames',{});f=frames.get(tf,{})
@@ -140,7 +244,7 @@ def flow_page(flows,seq,assets,tf,ctx,t):
     ranks=[dict(Symbol=s,**{'Pressure %':a.get('pressure'),'Delta USDT':a.get('delta'),'Volume USDT':a.get('quote'),'Return open-close %':a.get('return_pct'),'Trades':a.get('trades'),'Absorption proxy':a.get('absorption_proxy')}) for s,a in assets.get(tf,{}).items() if s in names];st.dataframe(pd.DataFrame(ranks),hide_index=True,width='stretch');st.caption('Proxy de absorción: |delta/volumen| ≥20% y cuerpo/rango ≤25%. No identifica órdenes pasivas ni footprint por precio.')
 
 def page():
-    st.markdown('<div class="mi-title">QUANT SYSTEM</div><div class="mi-d">UNIVERSAL MARKET INTELLIGENCE V1.3 · RESEARCH ONLY</div>',unsafe_allow_html=True)
+    st.markdown('<div class="mi-title">QUANT SYSTEM</div><div class="mi-d">UNIVERSAL MARKET INTELLIGENCE V1.3.1 · RESEARCH ONLY</div>',unsafe_allow_html=True)
     page_name=st.radio('Módulo',['Overview','Regime Intelligence','Market Flow','Data Quality'],horizontal=True);mode=st.radio('Modo',['LIVE','HISTORICAL'],horizontal=True);cols=st.columns(2);tf=cols[0].selectbox('Temporalidad',list(TF),index=3);days=cols[1].selectbox('Ventana (días)',[1,3,7,15,30,60,102],index=0);now=int(time.time()*1000);status={};assets={};t=now
     try:
         if mode=='LIVE':
@@ -157,7 +261,7 @@ def page():
                 rseq=[(i,evaluate(historical_rows(ctx,i))) for i in range(first,t+1,5*MIN)];st.caption('Timeline de régimen histórico limitada a últimos 7 días de la ventana por rendimiento.')
             st.caption('Histórico reconstruido a cierre; universo fijo actual (sesgo de supervivencia pendiente). No es un registro de observaciones LIVE.')
         st.button('Actualizar')
-        if page_name=='Overview':overview(ctx,t,flows)
+        if page_name=='Overview':overview(ctx,t,flows,mode,status)
         elif page_name=='Regime Intelligence':regime_page(r,rseq,ctx,t,tf,flows)
         elif page_name=='Market Flow':flow_page(flows,seq,assets,tf,ctx,t)
         else:
