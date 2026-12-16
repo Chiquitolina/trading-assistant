@@ -48,8 +48,13 @@ def historical_flow(tf,t,start):
     if not path.is_file() or not mp.is_file():return {},[]
     meta=json.loads(mp.read_text())
     if meta.get('pilot'):return {},[]
-    d=load_flow(str(path),path.stat().st_mtime_ns);c=boundary(t,tf);r=d.loc[c].to_dict() if c in d.index else {};r.update(close_ms=c) if r else None
-    seq=[(int(i),v.to_dict()) for i,v in d.loc[(d.index>=start)&(d.index<=t)].iterrows()];return r,seq
+    d=load_flow(str(path),path.stat().st_mtime_ns)
+    c=boundary(t,tf)
+    r=d.loc[c].to_dict() if c in d.index else {}
+    if r:
+        r['close_ms']=c
+    seq=[(int(i),v.to_dict()) for i,v in d.loc[(d.index>=start)&(d.index<=t)].iterrows()]
+    return r,seq
 
 def read_live(t,start,tf):
     path=Path(args.intelligence_db);empty=({},[],{},[],{},{});
@@ -281,7 +286,7 @@ def divergence_page(tf,start,t,mode):
     st.json({k:v for k,v in e.items() if k!='points'})
 
 def page():
-    st.markdown('<div class="mi-title">QUANT SYSTEM</div><div class="mi-d">UNIVERSAL MARKET INTELLIGENCE V1.3-C · RESEARCH ONLY</div>',unsafe_allow_html=True)
+    st.markdown('<div class="mi-title">QUANT SYSTEM</div><div class="mi-d">UNIVERSAL MARKET INTELLIGENCE V1.3-C.1 · RESEARCH ONLY</div>',unsafe_allow_html=True)
     page_name=st.radio('Módulo',['Overview','Regime Intelligence','Market Flow','Market Divergence','Data Quality'],horizontal=True);mode=st.radio('Modo',['LIVE','HISTORICAL'],horizontal=True);cols=st.columns(2);tf=cols[0].selectbox('Temporalidad',list(TF),index=3);days=cols[1].selectbox('Ventana (días)',[1,3,7,15,30,60,102],index=0);now=int(time.time()*1000);status={};assets={};t=now
     try:
         if mode=='LIVE':
