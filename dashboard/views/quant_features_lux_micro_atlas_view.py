@@ -39,23 +39,27 @@ def segment_cvd(f,step):
     return x
 
 
-def price_chart(b, cut, focus, maps, pre_hours, post_minutes):
+def price_chart(b, cut, focus, maps, pre_hours, post_minutes, intervals=None, anchors=None):
     lo=cut-pre_hours*60*v.MIN;hi=cut+post_minutes*v.MIN
     g=b[b.close_ms.between(lo+a.STEP,hi)]
     fig=go.Figure(go.Candlestick(x=utc(g.close_ms-a.STEP//2),open=g.open,high=g.high,low=g.low,close=g.close,
         increasing_line_color=BUY,decreasing_line_color=SELL,name="Velas 5m"))
-    # Only PRE snapshot geometry. Draw from availability for this snapshot, not arbitrary historical anchor.
-    m=maps[maps.cut_ms.eq(cut)].drop_duplicates("level_id")
-    for r in m.itertuples():
-        if r.level_id==focus["level_id"]:continue
-        if r.center<g.low.min()*.995 or r.center>g.high.max()*1.005:continue
-        color=SELL if r.side==1 else BUY
-        fig.add_shape(type="line",x0=utc(r.map_available_ms),x1=utc(hi),y0=r.center,y1=r.center,line=dict(color=color,dash="dot",width=1.4))
-        fig.add_annotation(x=utc(hi),y=r.center,text=f"{r.center:,.1f}",showarrow=False,xanchor="right",yshift=6,font=dict(color=color,size=10))
-    known=max(lo,int(focus.get("break_ms",cut))-a.STEP) if "break_ms" in focus else cut-a.STEP
-    fig.add_shape(type="rect",x0=utc(known),x1=utc(hi),y0=focus["low"],y1=focus["high"],
-                  line=dict(color=FOCUS,width=1),fillcolor="rgba(231,187,101,.12)",layer="below")
-    fig.add_annotation(x=utc(hi),y=focus["center"],text=f"Foco {focus['center']:,.1f}",showarrow=False,xanchor="right",font=dict(color=FOCUS,size=11))
+    if intervals is not None and anchors is not None:
+        from dashboard.views.quant_features_lux_micro_structure_v12_view import lifecycle
+        lifecycle(fig,g,lo,cut,hi,focus,maps,intervals,anchors)
+    else:
+        # Only PRE snapshot geometry. Draw from availability for this snapshot, not arbitrary historical anchor.
+        m=maps[maps.cut_ms.eq(cut)].drop_duplicates("level_id")
+        for r in m.itertuples():
+            if r.level_id==focus["level_id"]:continue
+            if r.center<g.low.min()*.995 or r.center>g.high.max()*1.005:continue
+            color=SELL if r.side==1 else BUY
+            fig.add_shape(type="line",x0=utc(r.map_available_ms),x1=utc(hi),y0=r.center,y1=r.center,line=dict(color=color,dash="dot",width=1.4))
+            fig.add_annotation(x=utc(hi),y=r.center,text=f"{r.center:,.1f}",showarrow=False,xanchor="right",yshift=6,font=dict(color=color,size=10))
+        known=max(lo,int(focus.get("break_ms",cut))-a.STEP) if "break_ms" in focus else cut-a.STEP
+        fig.add_shape(type="rect",x0=utc(known),x1=utc(hi),y0=focus["low"],y1=focus["high"],
+                      line=dict(color=FOCUS,width=1),fillcolor="rgba(231,187,101,.12)",layer="below")
+        fig.add_annotation(x=utc(hi),y=focus["center"],text=f"Foco {focus['center']:,.1f}",showarrow=False,xanchor="right",font=dict(color=FOCUS,size=11))
     fig.add_shape(type="line",x0=utc(cut),x1=utc(cut),y0=0,y1=1,yref="paper",line=dict(color=FOCUS,dash="dash",width=1))
     if post_minutes:
         fig.add_vrect(x0=utc(cut),x1=utc(hi),fillcolor=MUTED,opacity=.08,line_width=0)
@@ -124,6 +128,15 @@ def load_new(root,day,meta,read):
 
 def render_lux_micro_atlas(st,root):
     folder=Path(root).parent/"lux_micro_atlas_btc"
+    mode=st.radio("LUX Micro",["Atlas e inspección","Investigación · flujo y estructura","Calidad de horizontales"],horizontal=True,key="micro11_mode")
+    if mode=="Calidad de horizontales":
+        from dashboard.views.quant_features_lux_micro_structure_v12_view import render_quality
+        render_quality(st,folder)
+        return
+    if mode=="Investigación · flujo y estructura":
+        from dashboard.views.quant_features_lux_micro_research_v11_view import render_micro_research_v11
+        render_micro_research_v11(st,folder)
+        return
     st.subheader("LUX Micro · BTCUSDT")
     st.caption("Estructuras nativas 5m · inspección 1m · Binance USD-M Futures. Investigación histórica, no señales de operación.")
     if not (folder/"atlas_manifest.json").exists():
@@ -140,6 +153,14 @@ def render_lux_micro_atlas(st,root):
             n=n+".csv.gz";return read(str(folder/n),meta["hashes"][n])
         b,b5,contacts,maps,retests,prior=[get(n) for n in ("bars_1m","bars_5m","contacts","maps","retests","prior_flow5")]
     except (OSError,ValueError,KeyError) as exc:st.error(str(exc));return
+    intervals=anchors=quality=None
+    try:
+        from dashboard.views.quant_features_lux_micro_structure_v12_view import load_history,quality_panel
+        intervals,anchors,quality=load_history(folder,read)
+    except FileNotFoundError:
+        st.info("Historial de vigencia aún no generado: se mantiene el mapa PRE original. Ejecutá quant_features_lux_micro_structure_v12.")
+    except (OSError,ValueError,KeyError) as exc:
+        st.warning("Historial estructural no disponible: "+str(exc))
     k=st.columns(4)
     k[0].metric("Velas de estudio 5m",f"{meta['study_bars_5m']:,}")
     k[1].metric("Contactos 5m",f"{meta['contacts']:,}")
@@ -195,7 +216,7 @@ def render_lux_micro_atlas(st,root):
     choices=choices.sort_values(["cut_ms","level_id"]).reset_index(drop=True)
     c=st.columns([3,1,1])
     ix=c[0].selectbox("Caso",range(len(choices)),format_func=lambda i:f"{utc(choices.iloc[i].cut_ms).strftime('%H:%M')} UTC · {choices.iloc[i].label} · {choices.iloc[i].center:,.1f}",key="micro_atlas_case")
-    pre=c[1].selectbox("Contexto PRE (h)",[2,4,8,12,24],index=1,key="micro_atlas_pre")
+    pre=c[1].selectbox("Contexto PRE (h)",[2,4,8,12,24,48,72,120],index=4,key="micro_atlas_pre")
     detail=c[2].selectbox("Detalle PRE (min)",[15,30,60,120],index=1,key="micro_atlas_detail")
     post=30 if st.checkbox("Mostrar 30 min POST (sólo inspección retrospectiva)",False,key="micro_atlas_post") else 0
     r=choices.iloc[ix];cut=int(r.cut_ms);focus=r.to_dict()
@@ -209,8 +230,11 @@ def render_lux_micro_atlas(st,root):
         max_bubbles=x[1].selectbox("Máximo de celdas",[100,250,500],index=1,key="micro_atlas_max_bubbles")
     left,right=st.columns([1,1])
     left.markdown("**Mapa horizontal · 5m**")
-    left.plotly_chart(price_chart(b5,cut,focus,maps,pre,post),use_container_width=True)
-    left.caption("Dorado: banda foco. Otros niveles: hasta tres candidatos por lado del mapa PRE. Se proyectan sólo desde su snapshot, no desde el anclaje.")
+    left.plotly_chart(price_chart(b5,cut,focus,maps,pre,post,intervals,anchors),use_container_width=True)
+    if intervals is not None:
+        left.caption("Dorado: foco vigente; rombos: anclajes confirmados en el PRE. Otras líneas: niveles del mapa PRE con su historial de vigencia; huecos = inactivos. POST y retest discontinuos: referencia congelada, no vigencia futura.")
+    else:
+        left.caption("Vista anterior: líneas desde snapshot PRE. No representan toda la vigencia histórica.")
     right.markdown("**Reacción del precio · 1m y flujo**")
     if source.startswith("V151"):
         inspect_flow=f5;step=a.STEP
@@ -221,6 +245,12 @@ def render_lux_micro_atlas(st,root):
     right.plotly_chart(detail_chart(b,inspect_flow,cells,cut,focus,detail,post,step,min_quote,max_bubbles),use_container_width=True)
     if focus["high"]>b[b.close_ms.between(cut-detail*v.MIN+v.MIN,cut+post*v.MIN)].high.max() or focus["low"]<b[b.close_ms.between(cut-detail*v.MIN+v.MIN,cut+post*v.MIN)].low.min():
         right.caption("Parte de la banda foco puede quedar fuera del zoom del detalle; consultá el mapa 5m.")
+    if quality is not None:
+        st.markdown("#### Historia estructural antes del contacto")
+        qt=int(r.break_ms) if is_retest else cut
+        qr=quality[quality.level_id.eq(r.level_id)&quality.contact_ms.eq(qt)]
+        quality_panel(st,qr.iloc[0] if len(qr) else None,is_retest)
+    right.caption("Banda dorada del detalle = referencia del caso, no prueba de vigencia en todo el intervalo.")
     fl=feature[feature.close_ms.eq(cut)]
     st.markdown("#### Diagnóstico al cierre del caso")
     z=fl.iloc[0] if len(fl) else None
