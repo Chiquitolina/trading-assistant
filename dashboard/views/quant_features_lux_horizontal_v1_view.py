@@ -22,7 +22,10 @@ def chart(b,q,cut,ref,days=4,post=False,top=5):
     fig.update_layout(height=720,xaxis_rangeslider_visible=False,legend=dict(orientation='h'),margin=dict(l=10,r=10,t=30,b=10));return fig
 
 def render_lux(st,root):
-    version=st.radio("Versión Horizontal Reference", ["V1 original", "V2 memoria", "V3 activación", "V3.1 comportamiento", "V3.3 ejecución", "SHORT V1 pérdidas", "V3.4 Multi-Period", "V3.4B · Estrategias y cartera", "VIVO · Radar horizontal 30m", "VIVO V1.1 · Radar de situaciones"], horizontal=True, index=1)
+    version=st.radio("Versión Horizontal Reference", ["V1 original", "V2 memoria", "V3 activación", "V3.1 comportamiento", "V3.3 ejecución", "SHORT V1 pérdidas", "V3.4 Multi-Period", "V3.4B · Estrategias y cartera", "VIVO · Radar horizontal 30m", "VIVO V1.1 · Radar de situaciones", "VIVO V1.2 · Order Flow Bubbles"], horizontal=True, index=1)
+    if version=="VIVO V1.2 · Order Flow Bubbles":
+        from dashboard.views.quant_features_lux_horizontal_live_v12_view import render_lux_live_v12
+        render_lux_live_v12(st,root);return
     if version=="VIVO V1.1 · Radar de situaciones":
         from dashboard.views.quant_features_lux_horizontal_live_v11_view import render_lux_live_v11
         render_lux_live_v11(st,root);return
