@@ -128,7 +128,11 @@ def load_new(root,day,meta,read):
 
 def render_lux_micro_atlas(st,root):
     folder=Path(root).parent/"lux_micro_atlas_btc"
-    mode=st.radio("LUX Micro",["Atlas e inspección","Investigación · flujo y estructura","Calidad de horizontales","Secuencias Order Flow V1.3"],horizontal=True,key="micro11_mode")
+    mode=st.radio("LUX Micro",["Atlas e inspección","Investigación · flujo y estructura","Calidad de horizontales","Secuencias Order Flow V1.3","Failed Break V1.4"],horizontal=True,key="micro11_mode")
+    if mode=="Failed Break V1.4":
+        from dashboard.views.quant_features_lux_micro_failed_break_v14_view import render_failed_break_v14
+        render_failed_break_v14(st,folder)
+        return
     if mode=="Secuencias Order Flow V1.3":
         from dashboard.views.quant_features_lux_micro_sequential_v13_view import render_seq13
         render_seq13(st,folder)
