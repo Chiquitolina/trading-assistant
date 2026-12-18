@@ -40,9 +40,9 @@ if not t.empty:t=t.loc[start:end]
 fig=make_subplots(rows=6,cols=1,shared_xaxes=True,vertical_spacing=.025,subplot_titles=['Precio ejecutado / mid','OBI por profundidad','Liquidez BTC','Velocidad y aceleración OBI','Delta agresivo BTC','CVD por segmento'])
 for s,g in d.groupby('segment'):
     fig.add_trace(go.Scatter(x=g.index,y=g.mid,name='Mid',showlegend=False),row=1,col=1)
-    for k in [5,10,20,50]:fig.add_trace(go.Scatter(x=g.index,y=g[f'obi_{k}'],name=f'OBI {k}',legendgroup=str(k),showlegend=s==d.segment.iloc[0]),row=2,col=1)
-    for col in [f'bid_{n}',f'ask_{n}']:fig.add_trace(go.Scatter(x=g.index,y=g[col],name=col,showlegend=s==d.segment.iloc[0]),row=3,col=1)
-    for col in ['velocity','acceleration']:fig.add_trace(go.Scatter(x=g.index,y=g[col],name=col,showlegend=s==d.segment.iloc[0]),row=4,col=1)
+    for k in [5,10,20,50]:fig.add_trace(go.Scatter(x=g.index,y=g[f'obi_{k}'],name=f'OBI {k}',legendgroup=str(k),showlegend=bool(s==d.segment.iloc[0])),row=2,col=1)
+    for col in [f'bid_{n}',f'ask_{n}']:fig.add_trace(go.Scatter(x=g.index,y=g[col],name=col,showlegend=bool(s==d.segment.iloc[0])),row=3,col=1)
+    for col in ['velocity','acceleration']:fig.add_trace(go.Scatter(x=g.index,y=g[col],name=col,showlegend=bool(s==d.segment.iloc[0])),row=4,col=1)
 if not t.empty:
     for s,g in t.groupby('segment'):
         fig.add_trace(go.Candlestick(x=g.index,open=g.open,high=g.high,low=g.low,close=g.close,name='Trades',showlegend=False),row=1,col=1)
