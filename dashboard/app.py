@@ -8347,6 +8347,7 @@ def render_current_market_flow_panel(
 # =========================
 
 DASHBOARD_SECTIONS = {
+    "market_flow_v2": "Market Flow V2",
     "overview": "📊 Overview",
     "market_flow": "🌊 Market Flow",
     "rsi_market_lab": "RSI Market Lab",
@@ -8392,6 +8393,11 @@ selected_section = st.sidebar.radio(
     format_func=DASHBOARD_SECTIONS.get,
     key="dashboard_section",
 )
+
+if selected_section == "market_flow_v2":
+    from dashboard.market_flow_v2_view import render_market_flow_v2
+    render_market_flow_v2()
+    st.stop()
 
 if selected_section == "rsi_market_lab":
     from dashboard.views.rsi_market_lab_view import render_rsi_market_lab
