@@ -1,0 +1,23 @@
+test_barriers (test_dashboard.DashboardTest.test_barriers) ... ok
+test_candles (test_dashboard.DashboardTest.test_candles) ... ok
+test_cohort_coin (test_dashboard.DashboardTest.test_cohort_coin) ... ok
+test_cohort_full (test_dashboard.DashboardTest.test_cohort_full) ... ok
+test_coverage (test_dashboard.DashboardTest.test_coverage) ... ok
+test_day (test_dashboard.DashboardTest.test_day) ... ok
+test_duckdb_arrow_parity (test_dashboard.DashboardTest.test_duckdb_arrow_parity) ... skipped 'DuckDB no instalado'
+test_filters (test_dashboard.DashboardTest.test_filters) ... ok
+test_flow_recompute_full (test_dashboard.DashboardTest.test_flow_recompute_full) ... ok
+test_horizon_coin (test_dashboard.DashboardTest.test_horizon_coin) ... ok
+test_horizon_full (test_dashboard.DashboardTest.test_horizon_full) ... ok
+test_manifest_integrity (test_dashboard.DashboardTest.test_manifest_integrity) ... ok
+test_replay_only_allowed_tables (test_dashboard.DashboardTest.test_replay_only_allowed_tables) ... ok
+test_replay_prefix (test_dashboard.DashboardTest.test_replay_prefix) ... ok
+test_sample_paths (test_dashboard.DashboardTest.test_sample_paths) ... ok
+test_symbol (test_dashboard.DashboardTest.test_symbol) ... ok
+test_navigation (test_ui.UI.test_navigation) ... skipped 'Streamlit/Plotly no instalados'
+test_pages (test_ui.UI.test_pages) ... skipped 'Streamlit/Plotly no instalados'
+
+----------------------------------------------------------------------
+Ran 18 tests in 1.757s
+
+OK (skipped=3)

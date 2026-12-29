@@ -1,0 +1,145 @@
+{
+  "asset": {
+    "rows": 792,
+    "source": "asset-2026-11.csv",
+    "sha256": "0926f66cdee52dd74079de98dc94e4dbef95e069d517d3f1519ff051ca88234c",
+    "parquet_sha256": "7be668e3a651691e648cd1a1e785843a2a7f49b9b4935edfb08b2d49e8383db4"
+  },
+  "asset_types": {
+    "rows": 88,
+    "source": "asset_types.csv",
+    "sha256": "f7babf336164b4ae114f6d02ad57f417e405f5c6d385dc63ce81bbff7638af90",
+    "parquet_sha256": "fbce0e25ea0e2b07aa861f27a339cf77820d3a10a93fece060b2b7015bc182e8"
+  },
+  "barrier_summary": {
+    "rows": 72,
+    "source": "barrier_summary.csv",
+    "sha256": "41607597229e8c50a48f585dfe0cc51962b9fbb1de3d90f3c7c4768636c191be",
+    "parquet_sha256": "c56981317cbe1966b2beea5e331e4799741adfcf9f93397a17667f615a74bcdf"
+  },
+  "barriers": {
+    "rows": 6336,
+    "source": "barriers-2026-11.csv",
+    "sha256": "90589fd5edf46e308b2d86e57500084e426e6c420cec2ed479698234881d75ad",
+    "parquet_sha256": "7e4ecdb903dfcdb014ee779f766b8b6e113e3318d12cb9fe4d2a766dd77a28f7"
+  },
+  "cohort_crypto_only": {
+    "rows": 72,
+    "source": "cohort_crypto_only.csv",
+    "sha256": "4d8b72c73a8dd4550e82cf833bacb8e7b63a769ea5888e2d85b4bd618b804c5e",
+    "parquet_sha256": "cd65ceb64cfc1857e43ed19695f41214a12c3f849f80709578bd28f8bfedc1a0"
+  },
+  "cohort_summary": {
+    "rows": 72,
+    "source": "cohort_summary.csv",
+    "sha256": "ab9411641ded2331451405148d22cd4c1d1d2355119f05871bcabae9a609b9a7",
+    "parquet_sha256": "ec212a2881e521a0ff31254046b8d931147d7023f9eea63357977c2e454bb71f"
+  },
+  "cohorts": {
+    "rows": 188802,
+    "source": "cohorts-2026-11.csv",
+    "sha256": "55c3d475fffa6ac0993c7eaed69786d6e958c172d8857fb70e56b4177af55eb0",
+    "parquet_sha256": "49afe072a1028e714ad9331d214f00ded8949321d5ce927769911ab93cd78231"
+  },
+  "coverage": {
+    "rows": 96,
+    "source": "coverage-2026-11.csv",
+    "sha256": "f80e93d1415293663ca0a8384b4ea84720f442f102fc2bcf233a89e8e0f41b27",
+    "parquet_sha256": "08966aa02739b04e0dd48ef936000f59690e60a44a873f8adef4b02ebc7b0c96"
+  },
+  "crypto_15m_block_ci": {
+    "rows": 8,
+    "source": "crypto_15m_block_ci.csv",
+    "sha256": "4df5df935d8a1793b454f0b23a5999327a32f4eead2abdd77c49025ec5a0c96a",
+    "parquet_sha256": "234790cf2e2fcbb369844b81bec2f91739e4ba2421f728aa7ce7ef387bfd1757"
+  },
+  "daily": {
+    "rows": 23607,
+    "source": "daily-2026-11.csv",
+    "sha256": "fc8887a254eb75cdb076b305d626806b3b7719f00af98f2c37ce1dafdffad476",
+    "parquet_sha256": "8cdef6f8c4fb774d5693c72b7f8448a156a620af8cc18e79a5f25813ae3d263a"
+  },
+  "day_summary": {
+    "rows": 270,
+    "source": "day_summary.csv",
+    "sha256": "d4018d33f3cc48224cafcdc130b6dfb0c8302eb50beba1789422fb843da3cf68",
+    "parquet_sha256": "a6b93bc2b5cb249064a5c2fc2583a23ec81dc6a67c5b61fa56de1e421971d03d"
+  },
+  "flow_diagnostics": {
+    "rows": 84,
+    "source": "flow_diagnostics.csv",
+    "sha256": "b04a829fdc168f020f494faf2398dfd17537952da3bb8b6cfdd34ba9ff72b23b",
+    "parquet_sha256": "8a26f9f18282f4b0b30699dfab508680b5df451543d532463dfdbd9f97471832"
+  },
+  "flow_top_daily": {
+    "rows": 300,
+    "source": "flow_top_daily.csv",
+    "sha256": "a23d0a4148ad7bd078de7ea907c8b29363c34f212df2dbb15ebac9bcbf507470",
+    "parquet_sha256": "bb59281ab540c63192897d9edc6d991862d6395bcd852ed08af774611be571fb"
+  },
+  "horizon_crypto_only": {
+    "rows": 9,
+    "source": "horizon_crypto_only.csv",
+    "sha256": "b1ade1273c628ad2675607f45e52527381b2e34de3f10414025c11960f14e6b1",
+    "parquet_sha256": "444afaf2a6325cb8b84a1b1c62400c9bd2c19ef164b4cff82d7c6378b00ce8b0"
+  },
+  "horizon_summary": {
+    "rows": 9,
+    "source": "horizon_summary.csv",
+    "sha256": "e600e1d8c3f0ff07c9c7f54075b1d788e7d78fc8119681e31b792e086d6e774b",
+    "parquet_sha256": "6788d930a5c7f406d449fce061562243589ac9e78a8f3170af40d2abe62418b3"
+  },
+  "market_daily": {
+    "rows": 30,
+    "source": "market_daily.csv",
+    "sha256": "a3bbb949648d47fc9a407e8ad5ed6541d2ce38e024a2d7c94c653f6bf631f135",
+    "parquet_sha256": "126bee7f57714d6b1869553774db4d859d7f7f91c86eda00e6d1fbe1fbb62ece"
+  },
+  "resample_audit": {
+    "rows": 570,
+    "source": "resample_audit.csv",
+    "sha256": "cf905523518b4bb738c4d2ea7f145a57b47fad59bde72a9560a56c8c1149d802",
+    "parquet_sha256": "9c7faee481477eb20ba31ef72c1ec789d558f6f824b065c663680a7e422af2ba"
+  },
+  "sample_path_summary": {
+    "rows": 60,
+    "source": "sample_path_summary.csv",
+    "sha256": "231272db258038d64d0a612f8eedd1ed3873738e9d7022b8b5c0cdff3e2cec06",
+    "parquet_sha256": "b00eb183fc6a1a9276bc1fbe232faa393f1e3833ceeab9b96cde85f4622601db"
+  },
+  "symbol_summary": {
+    "rows": 792,
+    "source": "symbol_summary.csv",
+    "sha256": "177016ee48e18989afe5b90f98a8654c11f9f49c7b371aa3c2bdb1e6bd83d883",
+    "parquet_sha256": "a6aab71a61a8c88d06401fd4890d81cc079a35d6eae15e4102ea2c7710b030e2"
+  },
+  "flow15": {
+    "rows": 222532,
+    "source": "flow15-2026-11.parquet",
+    "sha256": "7cae0386eebcb1ae8eae0c9c707985a5a7054c18774f4eac3068048b2f878a5b",
+    "parquet_sha256": "7cae0386eebcb1ae8eae0c9c707985a5a7054c18774f4eac3068048b2f878a5b"
+  },
+  "sample_paths": {
+    "rows": 831345,
+    "source": "sample_paths.parquet",
+    "sha256": "50bd3a6beb37292449934b7c71aafc5d400c2796b71b5c4b8472c3c2bb44935f",
+    "parquet_sha256": "50bd3a6beb37292449934b7c71aafc5d400c2796b71b5c4b8472c3c2bb44935f"
+  },
+  "candles": {
+    "rows": 271930,
+    "source": "candles-2026-11.json",
+    "sha256": "2d50b1453a752f414fa6c22f94ad883f98e40687340f41a7226f01d6dacb9c11",
+    "discarded_partial": 0,
+    "parquet_sha256": "5729ae22ed1ab414624579506729b8e644f80ed0937226dba85f03d4b747a4da"
+  },
+  "instrument_catalog": {
+    "rows": 95,
+    "source": "coverage-2026-11.csv + exchange_info.json + asset_types.csv",
+    "source_sha256": {
+      "coverage-2026-11.csv": "f80e93d1415293663ca0a8384b4ea84720f442f102fc2bcf233a89e8e0f41b27",
+      "exchange_info.json": "f82a92bb1522cc84b8fcb5793764b3f2ad2fa4ad52e897e482166052eef10224",
+      "asset_types.csv": "f7babf336164b4ae114f6d02ad57f417e405f5c6d385dc63ce81bbff7638af90"
+    },
+    "parquet_sha256": "9d9b152903a827b92d51dde7d5f499df727ded3b78a2c5a5ea4d4461d144e89e"
+  }
+}

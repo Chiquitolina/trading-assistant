@@ -1,0 +1,13 @@
+test_ambiguous (test_lab.Test.test_ambiguous) ... ok
+test_audit (test_lab.Test.test_audit) ... ok
+test_barrier_order (test_lab.Test.test_barrier_order) ... ok
+test_future_only (test_lab.Test.test_future_only) ... ok
+test_gap (test_lab.Test.test_gap) ... ok
+test_horizon (test_lab.Test.test_horizon) ... ok
+test_prefix (test_lab.Test.test_prefix) ... ok
+test_resample (test_lab.Test.test_resample) ... ok
+
+----------------------------------------------------------------------
+Ran 8 tests in 0.272s
+
+OK

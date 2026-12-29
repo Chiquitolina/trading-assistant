@@ -1,0 +1,22 @@
+asset: 792 filas, todas las columnas OK
+asset_types: 88 filas, todas las columnas OK
+barrier_summary: 72 filas, todas las columnas OK
+barriers: 6,336 filas, todas las columnas OK
+cohort_crypto_only: 72 filas, todas las columnas OK
+cohort_summary: 72 filas, todas las columnas OK
+cohorts: 188,802 filas, todas las columnas OK
+coverage: 96 filas, todas las columnas OK
+crypto_15m_block_ci: 8 filas, todas las columnas OK
+daily: 23,607 filas, todas las columnas OK
+day_summary: 270 filas, todas las columnas OK
+flow_diagnostics: 84 filas, todas las columnas OK
+flow_top_daily: 300 filas, todas las columnas OK
+horizon_crypto_only: 9 filas, todas las columnas OK
+horizon_summary: 9 filas, todas las columnas OK
+market_daily: 30 filas, todas las columnas OK
+resample_audit: 570 filas, todas las columnas OK
+sample_path_summary: 60 filas, todas las columnas OK
+symbol_summary: 792 filas, todas las columnas OK
+flow15: 222,532 filas, todas las columnas OK
+sample_paths: 831,345 filas, todas las columnas OK
+candles: 271,930 filas, todas las columnas originales OK
