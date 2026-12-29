@@ -36,15 +36,15 @@ python3.10 -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt
 .venv/bin/python -m unittest discover -s tests -v
 (cd source_v1 && ../.venv/bin/python -m unittest -v test_lab)
-ss -ltn | grep ':8513' || true
+ss -ltn | grep ':8502' || true
 pm2 list
 ```
-Verificá que el puerto 8513 esté libre y que no exista ya un proceso `quant-dashboard-v2`. Si hay errores de tests, no iniciar. Si ambos están libres:
+Verificá que el puerto 8502 esté libre y que no exista ya un proceso `quant-dashboard-v2`. Si hay errores de tests, no iniciar. Si ambos están libres:
 ```bash
 pm2 start ecosystem.config.cjs --only quant-dashboard-v2
 pm2 logs quant-dashboard-v2 --lines 30
 # Ctrl+C para salir de los logs sin detener servicio
-curl -fsS http://127.0.0.1:8513/_stcore/health
+curl -fsS http://127.0.0.1:8502/_stcore/health
 pm2 list
 ```
 Opcional, persistir lista de procesos con `pm2 save` solo después de revisar el estado de los demás servicios (PM2 guarda el conjunto global).
@@ -53,9 +53,9 @@ No se aplica automáticamente ningún comando. Puerto y nombre son propuestas no
 Acceso inicial seguro (local):
 ```bash
 # Desde tu PC, sustituí usuario y host
-ssh -L 8513:127.0.0.1:8513 usuario@host-vps
+ssh -L 8502:127.0.0.1:8502 usuario@host-vps
 ```
-Abrir http://localhost:8513. El servidor escucha solo loopback; si querés acceso por dominio, configurar reverse proxy autenticado y TLS aparte. No exponer Streamlit directamente sin autenticación. No se incluye cambio de Nginx.
+Abrir http://localhost:8502. El servidor escucha solo loopback; si querés acceso por dominio, configurar reverse proxy autenticado y TLS aparte. No exponer Streamlit directamente sin autenticación. No se incluye cambio de Nginx.
 
 Arranque manual (alternativa a PM2, no ejecutar ambos a la vez):
 ```bash
@@ -122,3 +122,6 @@ dashboard_v2/
 ### Resultado de QA de esta entrega
 
 15 tests de dashboard aprobados, 3 omitidos por dependencias ausentes (DuckDB, navegación y smoke de páginas); 8 tests originales aprobados nuevamente. Ver reference/dashboard_tests.txt y reference/original_tests_rerun.txt. Comparación exacta (tolerancia 1e-12 relativa) de tablas migradas y barras contra el ZIP fuente: reference/migration_parity.txt. Todas las fuentes agregadas se conservan; las medianas no se promedian al agrupar.
+
+## Actualización V1.3
+Ver README_V1_3.md para las nuevas páginas, ejecución y alcance real. El bind externo 0.0.0.0 se conserva por solicitud anterior; proteger el puerto.

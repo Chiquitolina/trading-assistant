@@ -1,0 +1,18 @@
+{
+  "ER alta": 1,
+  "ER baja": 2,
+  "RVOL >=2": 4,
+  "Flow quintil superior": 8,
+  "Flow Top10": 16,
+  "Entrada Top10": 32,
+  "Persistencia Top10 4": 64,
+  "Taker comprador": 128,
+  "Taker vendedor": 256,
+  "Aceleración quote60": 512,
+  "Vol alta": 1024,
+  "Vol baja": 2048,
+  "Breadth alta": 4096,
+  "Breadth baja": 8192,
+  "BTC alineado": 16384,
+  "BTC opuesto": 32768
+}

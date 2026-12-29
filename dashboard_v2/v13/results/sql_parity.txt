@@ -1,0 +1,4 @@
+QA on real 20-symbol pilot (not full universe):
+conditional: SQL/Pandas parity OK
+matched: SQL/Pandas parity OK
+incremental: streaming ridge/sklearn parity OK
