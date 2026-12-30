@@ -3,8 +3,26 @@ __pycache__/
 *.pyc
 .pytest_cache/
 
-/v14/full/
-/v14/rest/
-/v14/panel_full/
+# V1.4.0 - Panel original
 /v14/results/
-/v14/audit_full/
+
+# V1.4.0 - Excluir datos pesados
+/v14/full/**
+/v14/rest/**
+/v14/panel_full/**
+/v14/audit_full/**
+
+# Permitir resultados estadísticos
+!/v14/full/*.csv
+!/v14/full/*.json
+
+!/v14/rest/*.csv
+!/v14/rest/*.json
+
+!/v14/panel_full/*.csv
+!/v14/panel_full/*.json
+
+# Permitir auditorías
+!/v14/audit_full/*.csv
+!/v14/audit_full/*.json
+!/v14/audit_full/*.md
