@@ -1,0 +1,106 @@
+{
+  "scope": "panel",
+  "requested_symbols": [
+    "BTCUSDT",
+    "GUAUSDT",
+    "CAPUSDT",
+    "SAPIENUSDT",
+    "DUSKUSDT",
+    "ORCAUSDT",
+    "RLCUSDT",
+    "GRASSUSDT",
+    "FHEUSDT",
+    "BEATUSDT",
+    "BICOUSDT",
+    "AWEUSDT",
+    "TUSDT",
+    "GMXUSDT",
+    "MANTAUSDT",
+    "TREEUSDT",
+    "PLUMEUSDT",
+    "MYXUSDT",
+    "NEWTUSDT",
+    "B2USDT",
+    "DOTUSDT",
+    "AVAUSDT",
+    "KOMAUSDT",
+    "BCHUSDT",
+    "PAXGUSDT",
+    "API3USDT",
+    "INUSDT",
+    "ORDERUSDT",
+    "CKBUSDT",
+    "4USDT",
+    "MASKUSDT",
+    "EULUSDT",
+    "CELOUSDT",
+    "FRAXUSDT",
+    "YBUSDT",
+    "AVAAIUSDT",
+    "AVNTUSDT",
+    "OPUSDT",
+    "BLESSUSDT",
+    "TUTUSDT"
+  ],
+  "archive_status": {
+    "verified": 1239,
+    "absent": 1
+  },
+  "raw_rows": 6852960,
+  "protocol_sha256": "ed0cf3c1180db9104bf1c9d23b3703ba1501f990e807bfbb07f1ad34b44728bb",
+  "forward": [
+    "2026-12-01",
+    "2026-12-29"
+  ],
+  "engine_sha256": "57edca57b8b65ee9c5fbd265956332ea9045c6feb536b4d9726e86b5c164eb18",
+  "counts": [
+    {
+      "split": "check",
+      "horizon": 15,
+      "n": 171073,
+      "symbols": 40,
+      "min_panel": 32,
+      "max_panel": 40
+    },
+    {
+      "split": "check",
+      "horizon": 60,
+      "n": 170953,
+      "symbols": 40,
+      "min_panel": 32,
+      "max_panel": 40
+    },
+    {
+      "split": "explore",
+      "horizon": 15,
+      "n": 169487,
+      "symbols": 40,
+      "min_panel": 33,
+      "max_panel": 40
+    },
+    {
+      "split": "explore",
+      "horizon": 60,
+      "n": 169369,
+      "symbols": 40,
+      "min_panel": 33,
+      "max_panel": 40
+    },
+    {
+      "split": "forward",
+      "horizon": 15,
+      "n": 104088,
+      "symbols": 40,
+      "min_panel": 31,
+      "max_panel": 40
+    },
+    {
+      "split": "forward",
+      "horizon": 60,
+      "n": 103977,
+      "symbols": 40,
+      "min_panel": 31,
+      "max_panel": 40
+    }
+  ]
+}

@@ -1,0 +1,30 @@
+# QUANT Market Behavior V1.4.0 — Independent Validation
+**29/12/2026 — investigación forward real ejecutada; panel predefinido, no censo completo.**
+## Qué se congeló
+V1.3 código engine y umbrales sin cambios, horizonte 15/60, referencias 15m, condiciones 16, mismas features y estrategia de regresión Ridge alpha=100. Protocolo SHA256 ed0cf3c1180db9104bf1c9d23b3703ba1501f990e807bfbb07f1ad34b44728bb registrado antes de abrir datos de diciembre. Universo fijo BTC + 39 COIN V1.3 por hash, de 528 elegibles; sin selección de resultados. Sep2–Oct16 entrenamiento, Oct17–Nov30 contraste previo, Dec1–28 forward UTC. Panel no equivale a mercado completo. Noviembre sólo aporta historia/entrenamiento previo, diciembre jamás ajusta modelos. No se optimizan estrategias, TP/SL ni costes.
+## Datos y auditoría
+1.240 combinaciones archivo/símbolo; 1.239 ZIP SHA256 verificadas, 1 HTTP404 (MANTAUSDT 28-dic), cero pendientes. 6.852.960 velas auditadas (incluye 1-sep, excluido del análisis); 1.611.360 diciembre. 120 ZIP mensuales históricos coinciden byte-hash con V1.3. Cero huecos internos dentro de archivos; no imputamos ausencias. 208.065 observaciones forward: 104.088 a 15m y 103.977 a 60m, 40 símbolos con al menos una observación; 31–40 simultáneamente elegibles. No son trades independientes. 20.000 réplicas circular temporal de tres días; ajuste Holm para 64 contrastes planificados por split con valores no estimables tratados como p=1. Estimación descriptiva/signo bootstrap aproximado, dependencia transversal preservada al remuestrear días, no prueba causal exacta.
+## Hipótesis principal: magnitud
+|H|Baseline diciembre|Top quintil Flow|Delta condicionado pp|IC descriptivo 95%|Holm aproximado|
+|---|---:|---:|---:|---|---:|
+|15m|0,894742%|1,305212%|+0,475367|[0,382723;0,583078]|0,006400|
+|60m|1,848987%|2,613636%|+0,898072|[0,697095;1,134207]|0,006400|
+Flow = volumen quote negociado en 60m, no inflow neto; el ranking es dentro de 40, no de 528. Comparación bruta +45,9% y +41,4% relativo al baseline, que incluye el quintil. Matching día UTC × vol15 × abs(ret15) cubre 99,986% de tratados. V1.3 censo había mostrado +0,5449pp y +1,0879pp en contraste; no comparación de tamaño directa. En el mismo panel contraste previo +0,383634 y +0,744341pp; diciembre refuerza la asociación. Cuatro semanas forward positivas en ambos horizontes (15m +0,6594/+0,3790/+0,5039/+0,3586; 60m +1,2753/+0,6809/+0,9740/+0,6600).
+Matching adicional dentro del activo: +0,443757pp 15m y +0,713909pp 60m, cobertura ~40,1% de tratados, 38 activos comparables, 34/38 y 32/38 delta positivo. Promedio por activo +0,717573 y +0,957776pp. Son análisis de robustez descriptivos sin ajuste de multiplicidad, no extrapolables a no emparejados. No matching explícito spread/liquidez intradía.
+## Dirección / información incremental
+Retorno firmado respecto al signo ret15 anterior: delta Flow +control -0,007175pp a 15m (IC [-0,018805;0,005169]); +0,002185pp a 60m ([-0,030775;0,040212]); Holm 1 en ambos. No condición supera Holm .05 en retorno firmado. El análisis dentro del activo sugiere retorno firmado negativo a 15m (-0,126490pp) pero descriptivo, cobertura 40%, no confirma reversión. No confundir rango con dirección.
+|H|Objetivo|Media entreno (MAE %)|Precio+vol|+Flow|+Breadth/BTC|
+|---|---|---:|---:|---:|---:|
+|15m|Rango|0,516808|0,356276|0,356185|0,356943|
+|60m|Rango|1,040539|0,753319|0,755266|0,759731|
+|15m|Firmado|0,413821|0,414434|0,414477|0,414764|
+|60m|Firmado|0,831816|0,832761|0,832925|0,833651|
+Flow mejora MAE rango 15m sólo 0,0255% relativo (casi nulo); empeora 60m 0,2585%. Contexto agregado empeora frente a +Flow en ambos horizontes. Precio+vol reduce MAE del rango frente a media entrenamiento, pero dirección no: R² firmado negativo. No se preservaron coeficientes del censo V1.3: entrenamos el algoritmo idéntico en el mismo panel sólo en exploración. Coeficientes congelados incluidos. No afirmar mejora estadísticamente significativa del MAE, no se hizo contraste de pérdidas.
+## Otras condiciones
+ER baja, Top10 y persistencia muestran deltas positivos de rango en ambos horizontes con Holm <.05 en el panel. Nueva entrada Top10 a 15m +0,2301pp; no extrapolar Top10 al censo. Taker comprador/vendedor muestran delta de rango negativo. Breadth/BTC secundarios no establecen dirección. Tablas exactas para las 16 condiciones en CSV. La prioridad sigue Flow para localizar actividad, no un gatillo.
+## Decisión
+La asociación Flow→magnitud se reproduce en el panel forward; la capacidad predictiva incremental no se reproduce de manera convincente. No se habilita operativa ni se infiere rentabilidad. Siguiente: cerrar V1.4.0 en el universo congelado completo (528 activos), con los parámetros ya registrados y sin seleccionar panel por resultados; luego V1.4.1 explorar si cambios de ranking/rvol/persistencia anticipan en vez de describir movimiento ya iniciado. V1.4.2/3/4 permanecen pendientes. Diciembre no volverá a tratarse como holdout virgen para variables nuevas.
+## Entrega y limitaciones
+Resultados reales, observaciones forward Parquet particionadas día/horizonte, snapshots causales separados, auditoría y modelos congelados; raws 1m reconstruibles pero no enviados. Streamlit página nueva con comparación, robustez semanal/activo, modelos y consulta DuckDB. No es replay causal 1m nuevo. Pruebas Python 3.12 (no ejecución real VPS 3.10.12), sintaxis Python 3.10. Dashboard 1.0, producción, LUX V2, config PM2 y puerto 8502 intactos. No se usaron subagentes; paralelismo local de red. Se repitió el análisis completo con pandas 2.2.3 (compatible con requirements V1.3), paridad numérica de todos los CSV analíticos a tolerancia 1e-9 relativa/1e-11 absoluta.
+
+Pruebas: 10/10 V1.4 aprobadas; AppTest página nueva en 15 y 60m sin errores. Regresión V1.3: 11 aprobadas y una omitida (complemento compacto de 90 días no recuperado en esta ejecución). Primera invocación de regresión en entorno de desarrollo de Streamlit detectó conflicto con server.port; repetida con STREAMLIT_GLOBAL_DEVELOPMENT_MODE=false sin cambiar archivos de configuración.
