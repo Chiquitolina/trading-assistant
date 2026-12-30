@@ -2,3 +2,9 @@
 __pycache__/
 *.pyc
 .pytest_cache/
+
+/v14/full/
+/v14/rest/
+/v14/panel_full/
+/v14/results/
+/v14/audit_full/
