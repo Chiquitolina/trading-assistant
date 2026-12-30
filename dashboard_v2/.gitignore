@@ -6,23 +6,39 @@ __pycache__/
 # V1.4.0 - Panel original
 /v14/results/
 
-# V1.4.0 - Excluir datos pesados
+# V1.4.0 - Excluir datos no autorizados
 /v14/full/**
 /v14/rest/**
 /v14/panel_full/**
 /v14/audit_full/**
 
-# Permitir resultados estadísticos
+# Universo completo
 !/v14/full/*.csv
 !/v14/full/*.json
+!/v14/full/observations/
+!/v14/full/observations/**/
+!/v14/full/observations/**/*.parquet
 
+# Activos restantes
 !/v14/rest/*.csv
 !/v14/rest/*.json
+!/v14/rest/snapshots.parquet
+!/v14/rest/observations/
+!/v14/rest/observations/**/
+!/v14/rest/observations/**/*.parquet
 
+# Panel comparativo
 !/v14/panel_full/*.csv
 !/v14/panel_full/*.json
+!/v14/panel_full/snapshots.parquet
+!/v14/panel_full/observations/
+!/v14/panel_full/observations/**/
+!/v14/panel_full/observations/**/*.parquet
 
-# Permitir auditorías
+# Auditorías
 !/v14/audit_full/*.csv
 !/v14/audit_full/*.json
 !/v14/audit_full/*.md
+
+# Archivo superior al límite de GitHub
+/v14/full/snapshots.parquet
